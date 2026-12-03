@@ -74,7 +74,8 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
     Parameters
     ----------
     seq_matrices : np.ndarray
-        2D array of sequence matrices (shape: n_sequences x sequence_length)
+        2D array of ternarized sequences (shape: n_sequences x sequence_length).
+        This array is modified during the optimization.
     max_iterations : int, default=1000
         Maximum number of optimization iterations
     fixed_indices : list or np.ndarray, optional
@@ -82,12 +83,13 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
         
     Returns
     -------
-    optimized_sequences : np.ndarray
-        Sequences with minimized kappa values
-    kappa_scores : np.ndarray
-        Final kappa scores for each sequence
+    np.ndarray
+        2D array of ternarized sequences (shape: n_sequences x sequence_length).
+        Kappa is checked for the starting sequence, every time the optimization
+        gets stuck (before the sequence is shuffled), and at the end. For each
+        sequence, the version with the lowest kappa out of those is returned.
     """
-    # Convert sequence matrices to ternary sequences
+    # The sequences are already ternarized (1 for positive, -1 for negative, 0 for neutral)
     ternary_seqs = seq_matrices
 
     # get num seqs, seq_length
@@ -104,10 +106,11 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
         modifiable_indices = np.arange(seq_length)
     
     # Calculate initial kappa scores
-    current_kappa = kappa(seq_matrices)
+    current_kappa = kappa(ternary_seqs, is_ternarized=True)
 
-    # set best_sequences to None. 
-    best_sequences=seq_matrices
+    # set best_sequences to a copy of the starting sequences. This needs to be
+    # a copy because ternary_seqs is modified in place during the optimization.
+    best_sequences = ternary_seqs.copy()
     # set best_kappas to current values since they are the best so far.
     best_kappas = current_kappa.copy()
     
@@ -249,16 +252,11 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
             without_improvement = 0
             # calculate current kappa
             current_kappa = kappa(ternary_seqs, is_ternarized=True)
-            # if best_sequences is None, save current sequences
-            if best_sequences is None:
-                best_sequences = ternary_seqs.copy()
-                best_kappas = current_kappa.copy()
-            else:
-                # find which sequences have lower kappa than best_sequences
-                for seq_idx in range(n_sequences):
-                    if current_kappa[seq_idx] < best_kappas[seq_idx]:
-                        best_sequences[seq_idx] = ternary_seqs[seq_idx].copy()
-                        best_kappas[seq_idx] = current_kappa[seq_idx]
+            # find which sequences have lower kappa than best_sequences
+            for seq_idx in range(n_sequences):
+                if current_kappa[seq_idx] < best_kappas[seq_idx]:
+                    best_sequences[seq_idx] = ternary_seqs[seq_idx].copy()
+                    best_kappas[seq_idx] = current_kappa[seq_idx]
                 
             # shuffle the sequence and keep trying. 
             for seq_idx in range(n_sequences):
@@ -286,6 +284,14 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
         
         # Recalculate global asymmetry after changes
         overall_asymmetry = calc_global_sigma(ternary_seqs)
+
+    # The sequences may have improved since the best sequences were last saved,
+    # so check one more time before returning.
+    current_kappa = kappa(ternary_seqs, is_ternarized=True)
+    for seq_idx in range(n_sequences):
+        if current_kappa[seq_idx] < best_kappas[seq_idx]:
+            best_sequences[seq_idx] = ternary_seqs[seq_idx].copy()
+            best_kappas[seq_idx] = current_kappa[seq_idx]
 
     return best_sequences
 

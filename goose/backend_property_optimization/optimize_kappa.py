@@ -11,7 +11,9 @@ import random
 import numpy as np
 from typing import List
 from goose.backend import parameters
-from goose.backend_property_calculation.calculate_kappa import charge_matrix_to_ternary, kappa
+from goose.backend_property_calculation.calculate_kappa import (
+    charge_matrix_to_ternary, kappa, kappa_target_is_unreachable,
+)
 from goose.backend_property_calculation.calculate_properties_batch import sequences_to_matrices, matrices_to_sequences
 from goose.backend_property_optimization.helper_functions import shuffle_sequence_return_matrix
 from goose.backend_property_optimization.minimize_kappa import efficient_kappa_minimization
@@ -49,6 +51,7 @@ def optimize_kappa(sequence, target_kappa,
         convert_input_seq_to_matrix (bool): If True, convert input sequence to matrix format before processing.
         inputting_matrix (bool): If True, inputting something ready to go. 
         avoid_shuffle (bool): If True, avoid shuffling sequences.
+            For a target kappa of 0.15 or lower, a sequence that gets stuck is still shuffled.
         fixed_indices (list or np.ndarray, optional): Indices to keep constant during optimization.
             If None, all positions can be modified.
     
@@ -110,6 +113,20 @@ def optimize_kappa(sequence, target_kappa,
     kappa_values = kappa_values[valid_indices]
     # also filter out from sequence_matrix
     sequence_matrix = sequence_matrix[valid_indices]
+    if inputting_matrix:
+        sequence = [sequence[index] for index in valid_indices]
+
+    if only_return_within_tolerance and num_iterations > 0 and not np.any(
+        np.abs(kappa_values - target_kappa) <= kappa_tolerance,
+    ):
+        length = ternarized_sequences.shape[1]
+        positive_counts = np.count_nonzero(ternarized_sequences == 1, axis=1)
+        negative_counts = np.count_nonzero(ternarized_sequences == -1, axis=1)
+        # Swaps preserve both charge counts. If every composition is
+        # unreachable, further optimizer iterations cannot yield a hit.
+        if all(kappa_target_is_unreachable(length, positive, negative, target_kappa, kappa_tolerance)
+               for positive, negative in set(zip(positive_counts, negative_counts))):
+            return None
 
     prev_kappa_values = kappa_values.copy()  # Store initial kappa values for stagnation detection
 
@@ -174,6 +191,13 @@ def optimize_kappa(sequence, target_kappa,
                         result = decrease_kappa(current_seq, fixed_indices=fixed_indices)
                     else:
                         result = efficient_kappa_minimization(current_seq, iters, fixed_indices=fixed_indices)
+                        # if the minimization could not lower kappa, the sequence is stuck.
+                        # Shuffle it so that the next iterations start from a new arrangement.
+                        # This is done even if avoid_shuffle is True because otherwise the
+                        # minimization is called over and over on a sequence it cannot improve.
+                        if kappa(result, is_ternarized=True)[0] > kappa_values[idx] - 1e-6:
+                            # the first sequence that is returned is not shuffled, so we take the second one.
+                            result = shuffle_sequence_return_matrix(result[:1], num_shuffles=2, fixed_indices=fixed_indices)[1:]
                     modified_sequences[idx] = result[0]
                 
         # Recalculate kappa for sequences that haven't reached target

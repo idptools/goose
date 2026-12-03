@@ -82,8 +82,8 @@ def optimize_seq_dims(input_sequence, rg_or_re, objective_dim, allowed_error=Non
     either sequence collapse or expansion based on the current vs target dimensions.
     """
     # Set default error tolerance
-    if allowed_error == None:
-        allowed_error = parameters.rg_error if rg_or_re == 'rg' else parameters.re_error
+    if allowed_error is None:
+        allowed_error = parameters.MAXIMUM_RG_RE_ERROR
     
     # Configure amino acid pools and bias dictionaries
     if reduce_pos_charged:
@@ -114,7 +114,7 @@ def optimize_seq_dims(input_sequence, rg_or_re, objective_dim, allowed_error=Non
     
     # Check if sequence already meets criteria
     if abs(current_dim - objective_dim) <= allowed_error:
-        return current_sequence
+        return [current_sequence] if return_all_sequences else current_sequence
     
     # Optimization variables
     best_sequence = current_sequence

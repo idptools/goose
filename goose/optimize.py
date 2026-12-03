@@ -28,15 +28,15 @@ from goose.data import amino_acids
 # UTILITY FUNCTIONS
 # ==============================================================================
 
-def build_random_sequence(target_length: int) -> str:
+def build_random_sequence(target_length: int, *, rng=random) -> str:
     """Build a random amino acid sequence"""
-    return ''.join(random.choices(
+    return ''.join(rng.choices(
         list(amino_acids.amino_acid_dat.keys()), 
         k=target_length
     ))
 
 
-def build_diverse_initial_sequences(target_length: int, num_sequences: int = 5) -> List[str]:
+def build_diverse_initial_sequences(target_length: int, num_sequences: int = 5, *, rng=random) -> List[str]:
     """Build multiple diverse initial sequences to find the best starting point.
     
     Generates candidates until either ``num_sequences`` unique sequences exist
@@ -67,15 +67,15 @@ def build_diverse_initial_sequences(target_length: int, num_sequences: int = 5) 
             seen.add(seq)
             sequences.append(seq)
     
-    _add(build_random_sequence(target_length))
+    _add(build_random_sequence(target_length, rng=rng))
     max_attempts = max(num_sequences * 5, num_sequences + 10)
     attempts = 0
     while len(sequences) < num_sequences and attempts < max_attempts:
         if len(sequences) % 2 == 0:
-            _add(build_random_sequence(target_length))
+            _add(build_random_sequence(target_length, rng=rng))
         else:
-            disorder_aas = base_aas + random.choice(biased_lists)
-            _add(''.join(random.choices(disorder_aas, k=target_length)))
+            disorder_aas = base_aas + rng.choice(biased_lists)
+            _add(''.join(rng.choices(disorder_aas, k=target_length)))
         attempts += 1
     return sequences
 
@@ -157,8 +157,7 @@ class SequenceOptimizer:
         recompute_norm_on_emergency: bool = True,  # Blend new normalization
                                                    # factors after emergency
                                                    # diversity injection.
-        seed: Optional[int] = None,  # Optional RNG seed for reproducibility.
-                                     # Seeds both random and numpy.random.
+        seed: Optional[int] = None,  # Optional seed for the optimizer's local RNG.
         max_cache_size: int = 1000,  # Maximum sequences kept in the property
                                      # evaluation cache (LRU eviction). The
                                      # sequence-id map shares this bound.
@@ -421,13 +420,8 @@ class SequenceOptimizer:
         self.max_norm_boost = max_norm_boost
         self.norm_boost_decay = norm_boost_decay
         self.recompute_norm_on_emergency = recompute_norm_on_emergency
-        # Seed RNGs for reproducibility (#16). Note that some property classes
-        # may call into external libraries with their own RNG state; users
-        # seeking strict determinism should also seed those.
         self.seed = seed
-        if seed is not None:
-            random.seed(seed)
-            np.random.seed(seed)
+        self._rng = random if seed is None else random.Random(seed)
         
         # Cache size bound (#15/#24)
         self.max_cache_size = max(int(max_cache_size), 16)
@@ -614,6 +608,8 @@ class SequenceOptimizer:
         ``{index: residue}`` mapping, the mapping takes precedence and this
         sequence is stamped to match it.
         """
+        if not isinstance(sequence, str) or any(aa not in self.aa_list_without for aa in sequence):
+            raise ValueError('Initial sequence contains an invalid amino acid or is not a string.')
         if len(sequence) != self.target_length:
             raise ValueError(f"Initial sequence length {len(sequence)} does not match target length {self.target_length}")
 
@@ -1224,12 +1220,12 @@ class SequenceOptimizer:
         if self.parent_selection == "best":
             return self._elite_pool[0][2]
         if self.parent_selection == "uniform":
-            return random.choice(self._elite_pool)[2]
+            return self._rng.choice(self._elite_pool)[2]
         # rank-weighted: 1, 1/2, 1/3, ... favors better seeds but still
         # samples weaker ones for diversity.
         n = len(self._elite_pool)
         weights = [1.0 / (i + 1) for i in range(n)]
-        return random.choices(
+        return self._rng.choices(
             [entry[2] for entry in self._elite_pool],
             weights=weights,
             k=1,
@@ -1497,6 +1493,8 @@ class SequenceOptimizer:
                     f"{max_reachable} can be reached given the fixed residues "
                     f"and {n_free} free position(s)."
                 )
+        if self._aa_group_bounds:
+            self._solve_group_counts(self.target_length, fixed_counts)
 
     def _apply_fixed(self, sequence: str) -> str:
         """Stamp the fixed residues onto an externally generated sequence.
@@ -1547,11 +1545,11 @@ class SequenceOptimizer:
             return sequence
         n = min(n, len(free))
         seq_list = list(sequence)
-        for pos in random.sample(free, n):
+        for pos in self._rng.sample(free, n):
             old_aa = seq_list[pos]
             choices = self.aa_list_without.get(old_aa, self.aa_list)
             if choices:
-                seq_list[pos] = random.choice(choices)
+                seq_list[pos] = self._rng.choice(choices)
         return ''.join(seq_list)
 
     def _fixed_aware_shuffle(self, sequence: str) -> str:
@@ -1570,12 +1568,12 @@ class SequenceOptimizer:
         free_chars = [seq_list[i] for i in free]
         n_free = len(free_chars)
         window = self.shuffle_window_size
-        if random.random() < self.global_shuffle_probability or n_free <= window:
-            random.shuffle(free_chars)
+        if self._rng.random() < self.global_shuffle_probability or n_free <= window:
+            self._rng.shuffle(free_chars)
         else:
-            start = random.randrange(n_free - window + 1)
+            start = self._rng.randrange(n_free - window + 1)
             block = free_chars[start:start + window]
-            random.shuffle(block)
+            self._rng.shuffle(block)
             free_chars[start:start + window] = block
         for pos, char in zip(free, free_chars):
             seq_list[pos] = char
@@ -1704,6 +1702,34 @@ class SequenceOptimizer:
                 )
         return per_aa, group_bounds
 
+    def _solve_group_counts(self, length: int, fixed_counts: Dict[str, int]) -> Dict[str, int]:
+        """Find a jointly feasible integer composition when greedy filling stalls."""
+        from scipy.optimize import Bounds, LinearConstraint, milp
+
+        aa_bounds = self._aa_count_bounds
+        lower = [max(aa_bounds[aa][0], fixed_counts.get(aa, 0)) for aa in self.aa_list]
+        upper = [aa_bounds[aa][1] for aa in self.aa_list]
+        groups = self._aa_group_bounds
+        rows = [[1] * len(self.aa_list)]
+        rows.extend([int(aa in members) for aa in self.aa_list] for members, _, _ in groups)
+        group_min = [length] + [lo for _, lo, _ in groups]
+        group_max = [length] + [hi for _, _, hi in groups]
+
+        result = milp(
+            np.zeros(len(self.aa_list)), integrality=np.ones(len(self.aa_list)),
+            bounds=Bounds(lower, upper), constraints=LinearConstraint(rows, group_min, group_max),
+        )
+        if result.status == 2:
+            raise ValueError('aa_fraction_ranges and fixed_positions have no jointly feasible composition.')
+        if not result.success:
+            raise RuntimeError(f'Could not solve the amino-acid composition constraints: {result.message}')
+        counts = {aa: round(value) for aa, value in zip(self.aa_list, result.x)}
+        if (sum(counts.values()) != length
+                or any(not lo <= counts[aa] <= hi for aa, lo, hi in zip(self.aa_list, lower, upper))
+                or any(not lo <= sum(counts[aa] for aa in members) <= hi for members, lo, hi in groups)):
+            raise RuntimeError('The composition solver returned a sequence that violates the count bounds.')
+        return counts
+
     def _build_constrained_random_sequence(self, target_length: int) -> str:
         """Build a random sequence whose AA counts respect both per-AA and
         group bounds in ``_aa_count_bounds`` / ``_aa_group_bounds``.
@@ -1739,12 +1765,12 @@ class SequenceOptimizer:
                 if group_counts[gi] < gmin
             ]
             if underfill:
-                gi = random.choice(underfill)
+                gi = self._rng.choice(underfill)
                 members = groups[gi][0]
                 pool = list(members)
-                random.shuffle(pool)
+                self._rng.shuffle(pool)
             else:
-                random.shuffle(aa_pool)
+                self._rng.shuffle(aa_pool)
                 pool = aa_pool
             chosen = None
             for aa in pool:
@@ -1761,13 +1787,16 @@ class SequenceOptimizer:
                 chosen = aa
                 break
             if chosen is None:
-                # Should not happen given feasibility checks, but bail out
-                # rather than infinite-loop.
                 break
             counts[chosen] += 1
             for gi in aa_to_groups[chosen]:
                 group_counts[gi] += 1
             remainder -= 1
+
+        # Overlapping groups can consume each other's available positions. A
+        # full-length greedy result may still miss a group minimum.
+        if remainder or any(count < lo for count, (_, lo, _) in zip(group_counts, groups)):
+            counts = self._solve_group_counts(target_length, fixed_counts or {})
 
         if fixed_map:
             # Only the surplus over what the fixed positions already provide
@@ -1785,7 +1814,7 @@ class SequenceOptimizer:
                     f"aa_fraction_ranges and fixed_positions are jointly "
                     f"satisfiable."
                 )
-            random.shuffle(free_chars)
+            self._rng.shuffle(free_chars)
             seq_list: List[str] = [''] * target_length
             for idx, aa in fixed_map.items():
                 seq_list[idx] = aa
@@ -1797,7 +1826,7 @@ class SequenceOptimizer:
         for aa, c in counts.items():
             if c:
                 chars.extend([aa] * c)
-        random.shuffle(chars)
+        self._rng.shuffle(chars)
         return ''.join(chars)
 
     def _constrained_point_mutation(self, sequence: str) -> str:
@@ -1864,7 +1893,7 @@ class SequenceOptimizer:
             ]
             if not removable:
                 break
-            random.shuffle(removable)
+            self._rng.shuffle(removable)
             chosen_pair: Optional[Tuple[str, str]] = None
             for old_aa in removable:
                 # Per-AA-feasible acceptors.
@@ -1874,13 +1903,13 @@ class SequenceOptimizer:
                     and _pair_legal(old_aa, a)
                 ]
                 if acceptors:
-                    chosen_pair = (old_aa, random.choice(acceptors))
+                    chosen_pair = (old_aa, self._rng.choice(acceptors))
                     break
             if chosen_pair is None:
                 break
             old_aa, new_aa = chosen_pair
             positions = aa_positions[old_aa]
-            idx = random.randrange(len(positions))
+            idx = self._rng.randrange(len(positions))
             pos = positions[idx]
             # O(1) removal: swap-pop.
             positions[idx] = positions[-1]
@@ -1936,11 +1965,11 @@ class SequenceOptimizer:
 
         for _ in range(n):
             # Pick a random first position.
-            i = swappable[random.randrange(n_swappable)] if swappable is not None else random.randrange(seq_len)
+            i = swappable[self._rng.randrange(n_swappable)] if swappable is not None else self._rng.randrange(seq_len)
             # Find a second position with a different AA (up to 10 attempts
             # to keep this O(1) average-case).
             for _ in range(10):
-                j = swappable[random.randrange(n_swappable)] if swappable is not None else random.randrange(seq_len)
+                j = swappable[self._rng.randrange(n_swappable)] if swappable is not None else self._rng.randrange(seq_len)
                 if seq_list[i] != seq_list[j]:
                     seq_list[i], seq_list[j] = seq_list[j], seq_list[i]
                     break
@@ -2002,8 +2031,8 @@ class SequenceOptimizer:
             point_mut = self._fixed_point_mutation
             multi_mut = self._fixed_multi_mutations
         else:
-            point_mut = make_point_mutation
-            multi_mut = make_multi_mutations
+            point_mut = lambda seq: make_point_mutation(seq, seed=self._rng.getrandbits(64))
+            multi_mut = lambda seq, n: make_multi_mutations(seq, n, seed=self._rng.getrandbits(64))
 
         # Generate single point mutations
         for _ in range(single_mut_count):
@@ -2033,7 +2062,7 @@ class SequenceOptimizer:
                 else:
                     # Normal: exponential favoring small mutations (original behavior)
                     weights = [2 ** (max_muts - i) for i in mut_range]
-                num_muts = random.choices(list(mut_range), weights=weights)[0]
+                num_muts = self._rng.choices(list(mut_range), weights=weights)[0]
             else:
                 num_muts = self.min_mutations
             
@@ -2052,7 +2081,8 @@ class SequenceOptimizer:
                         shuffle_sequence(
                         sequence,
                         window_size=self.shuffle_window_size,
-                        global_shuffle_probability=self.global_shuffle_probability
+                        global_shuffle_probability=self.global_shuffle_probability,
+                        seed=self._rng.getrandbits(64),
                     )
                 )
 
@@ -2384,7 +2414,7 @@ class SequenceOptimizer:
                     diverse_sequences.append(seq)
                 attempts += 1
         else:
-            diverse_sequences = build_diverse_initial_sequences(self.target_length, num_sequences=10)
+            diverse_sequences = build_diverse_initial_sequences(self.target_length, num_sequences=10, rng=self._rng)
             if self._fixed_map:
                 # Never let the escape hatch discard the fixed residues.
                 diverse_sequences = list(dict.fromkeys(
@@ -2580,7 +2610,9 @@ class SequenceOptimizer:
                         "check aa_fraction_ranges feasibility."
                     )
             else:
-                initial_candidates = build_diverse_initial_sequences(self.target_length, num_sequences=self.num_starting_candidates)
+                initial_candidates = build_diverse_initial_sequences(
+                    self.target_length, num_sequences=self.num_starting_candidates, rng=self._rng,
+                )
                 if self._fixed_map:
                     # The diverse builder is unaware of fixed positions, so
                     # stamp them in. Re-deduplicate afterwards since stamping
@@ -2670,7 +2702,7 @@ class SequenceOptimizer:
                 if self._aa_count_bounds is not None:
                     norm_ref = self._build_constrained_random_sequence(self.target_length)
                 else:
-                    norm_refs = build_diverse_initial_sequences(self.target_length, num_sequences=5)
+                    norm_refs = build_diverse_initial_sequences(self.target_length, num_sequences=5, rng=self._rng)
                     if self._fixed_map:
                         # Keep the reference inside the feasible space so the
                         # normalization scale reflects sequences the optimizer

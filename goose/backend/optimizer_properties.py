@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Tuple, Dict, Callable, Union, List
 from enum import Enum
 from functools import lru_cache as _lru_cache
+import math as _math
 import numpy as np
 import statistics as stat
 import logging
@@ -382,7 +383,8 @@ class ProteinProperty(ABC):
     def calculate_error(self, current_value: float) -> float:
         """
         Calculate the error between the current value and the target value based on the constraint type.
-        Updated to use batch calculation for consistency.
+        A single finite float is calculated directly. Anything else uses the batch 
+        calculation for consistency.
 
         Parameters
         ----------
@@ -394,6 +396,37 @@ class ProteinProperty(ABC):
         float
             The calculated error (always positive)
         """
+        # Fast path for a single finite float, which is what we get for almost every
+        # sequence evaluated during optimization. This is the same calculation as
+        # calculate_error_batch without building a one element array. Anything else
+        # (NaN/inf, other types, a target value that is not an int or float such as a
+        # numpy float32, or a subclass that overrides calculate_error_batch) uses the
+        # batch calculation below so validation and behavior stay the same.
+        if (isinstance(current_value, float) and _math.isfinite(current_value)
+                and isinstance(self.target_value, (int, float))
+                and getattr(self.calculate_error_batch, '__func__', None) is ProteinProperty.calculate_error_batch):
+            # float() is used so that numpy floats are calculated in the same way as python floats.
+            # The error is only returned from here if the difference is a finite number.
+            # A difference that overflows uses the batch calculation below, as does a
+            # difference of exactly zero for the minimum and maximum constraints.
+            if self.constraint_type == ConstraintType.EXACT:
+                # Absolute difference from target
+                difference = float(current_value) - float(self.target_value)
+                if _math.isfinite(difference):
+                    return abs(difference)
+
+            elif self.constraint_type == ConstraintType.MINIMUM:
+                # Penalty only when below minimum
+                difference = float(self.target_value) - float(current_value)
+                if _math.isfinite(difference) and difference != 0.0:
+                    return max(0.0, difference)
+
+            elif self.constraint_type == ConstraintType.MAXIMUM:
+                # Penalty only when above maximum
+                difference = float(current_value) - float(self.target_value)
+                if _math.isfinite(difference) and difference != 0.0:
+                    return max(0.0, difference)
+
         # Use batch calculation for single value to ensure consistency
         # This also provides automatic validation
         batch_result = self.calculate_error_batch([current_value])

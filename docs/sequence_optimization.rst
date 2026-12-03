@@ -22,7 +22,7 @@ The ``SequenceOptimizer`` has been completely rewritten to provide:
 * **Linear Profiles for Values**: You can now set ``can_be_linear_profile=True`` for some properties and provide a sequence or list of target values. The optimizer will then attempt to match the profile along the values. 
 * **Hard Composition Constraints**: ``aa_fraction_ranges`` can enforce hard per-residue or grouped composition targets or bounds during candidate generation, which is often faster and more reliable than treating composition as another soft optimization objective.
 * **Population Diversity Controls**: ``elite_pool_size`` and ``parent_selection`` can retain multiple strong parent sequences instead of mutating only the current best sequence.
-* **Reproducibility Controls**: ``seed`` makes repeated runs deterministic for the optimizer's own random choices, and ``max_cache_size`` bounds cache growth.
+* **Reproducibility Controls**: Create a fresh optimizer with the same ``seed`` and inputs to repeat its random choices, including native mutations and shuffles. ``max_cache_size`` bounds cache growth.
 
 Critical Differences between SequenceOptimizer and Create Functionality
 -----------------------------------------------------------------------
@@ -315,6 +315,10 @@ Hard Composition Constraints During Optimization
 ------------------------------------------------
 
 If you want composition to act as a hard constraint on every generated candidate, use ``aa_fraction_ranges`` on the optimizer itself rather than the ``AminoAcidFractions`` property.
+
+Overlapping residue groups share the same residue counts. If no integer
+composition satisfies all group bounds and fixed residues, GOOSE raises an
+error.
 
 Each ``aa_fraction_ranges`` value can be either:
 

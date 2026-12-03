@@ -25,7 +25,7 @@ requires-python = ">=3.9, <3.14" # setting upper bound because torch does not pl
 # define dependencies
 # are not the same as the INSTALL dependencies. 
 dependencies = [
-    "scipy",
+    "scipy>=1.9",
     "matplotlib",
     "numpy",
     "torch",

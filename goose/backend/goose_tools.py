@@ -221,10 +221,10 @@ def check_props_parameters(length, **kwargs):
     if kwargs['kappa'] != None:
         if kwargs['FCR'] == 0:
             raise GooseInputError('Cannot specifiy kappa values when FCR is 0.')
-        if kwargs['FCR'] != None:
-            if kwargs['NCPR'] != None:
-                if kwargs['NCPR'] == kwargs['FCR']:
-                    raise GooseInputError('Cannot have NCPR = FCR for kappa to be a value other than -1.')
+        fcr, ncpr = kwargs['FCR'], kwargs['NCPR']
+        if ncpr is not None:
+            if abs(ncpr) >= 1 or (fcr is not None and round(length * (fcr - abs(ncpr)) / 2) == 0):
+                raise GooseInputError('Kappa requires at least one residue of each charge sign after rounding.')
 
     # verify that charged residues not in exclude if FCR or NCPR specified.
     if kwargs['exclude']!= None:
@@ -255,12 +255,16 @@ def check_props_parameters(length, **kwargs):
             check_charge_val = kwargs['FCR']
 
         # now calculate maximum charge value
-        max_possible_charge_value = calculate_max_charge(length=length,
-                                                         cur_hydropathy=kwargs['hydropathy'],
-                                                         net_charge=kwargs['NCPR'],
-                                                         empirical=False)
+        net_charge = None if kwargs['NCPR'] is None else kwargs['NCPR'] * length
+        try:
+            max_possible_charge_value = calculate_max_charge(length=length,
+                                                             cur_hydropathy=kwargs['hydropathy'],
+                                                             net_charge=net_charge,
+                                                             empirical=False)
+        except ValueError as error:
+            raise GooseInputError(str(error)) from error
         # now see if charge value used is within bounds
-        if check_charge_val > max_possible_charge_value:
+        if check_charge_val > max_possible_charge_value + 1e-12:
             curhydro = kwargs['hydropathy']
             error_message = f"The specified hydropathy value {curhydro} is not possible with the specified FCR value of {kwargs['FCR']}. The maximum possible FCR for this hydropathy is {max_possible_charge_value}."
             raise GooseInputError(error_message)

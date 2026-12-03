@@ -10,9 +10,10 @@ from goose import goose_exceptions
 from goose.backend import goose_tools, parameters
 from goose.backend_property_calculation.calculate_properties_batch import matrices_to_sequences
 from goose.backend_property_calculation.calculate_kappa import kappa as calculate_kappa
+from goose.backend_property_calculation.calculate_kappa import kappa_target_is_unreachable
 from goose.backend_property_optimization.optimize_kappa import optimize_kappa
 from goose.backend_property_optimization.optimize_hydropathy import optimize_hydropathy
-from goose.backend_sequence_generation.sequence_by_probability import SequenceGenerator
+from goose.backend_sequence_generation.sequence_by_probability import SequenceGenerator, SequenceParameters
 from goose.backend_sequence_generation.sequence_by_fractions import FractionBasedSequenceGenerator
 from goose.backend_sequence_generation.sequence_by_class import create_sequence_by_class
 from goose.backend_sequence_generation.sequence_by_dimensions import create_seq_by_dims
@@ -263,6 +264,14 @@ def by_properties(length,
             if required_kappa_batch_size < 1:
                 required_kappa_batch_size = 1
 
+    if kappa is not None and kappa != -1 and fcr is not None and ncpr is not None:
+        positive, negative = SequenceParameters._calculate_charged_residues(fcr, ncpr, length)
+        if kappa_target_is_unreachable(length, positive, negative, kappa, kappa_tolerance):
+            raise goose_exceptions.GooseFail(
+                f'Kappa {kappa:g} is unreachable within tolerance {kappa_tolerance:g} for '
+                f'{positive} positive and {negative} negative residues at length {length}.',
+            )
+
     # initialize the sequence generators
     seq_gen = SequenceGenerator( 
                  use_weighted_probabilities=use_weighted_probabilities)
@@ -313,6 +322,8 @@ def by_properties(length,
             valid_indices = np.where(kappa_values != -1)[0]
             # get valid sequences
             seqs = seqs[valid_indices]
+            if len(seqs) == 0:
+                continue
 
             # iterate over sequences that have made it this far. 
             # get first successful kappa seq. This is needed because kappa is computationally intensive. 

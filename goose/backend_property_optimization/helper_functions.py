@@ -4,6 +4,7 @@ the shuffled sequences in a matrix format
 '''
 
 import numpy as np
+from goose.goose_exceptions import GooseInputError
 from goose.data import aa_list_probabilities as aa_probs
 
 def shuffle_sequence_return_matrix(seq_array, num_shuffles=1000, fixed_indices=None):
@@ -54,7 +55,7 @@ def shuffle_sequence_return_matrix(seq_array, num_shuffles=1000, fixed_indices=N
     return shuffled_matrix
 
 
-def generate_random_sequence(length, probabilities=None):
+def generate_random_sequence(length, probabilities=None, *, exclude_aas=None):
     """
     Generate a random sequence of a given length based on specified amino acid probabilities.
     
@@ -62,17 +63,24 @@ def generate_random_sequence(length, probabilities=None):
         length (int): The length of the sequence to generate.
         probabilities (dict, optional): A dictionary mapping amino acids to their probabilities.
                                     If None, uses default probabilities.
+        exclude_aas (list, optional): Amino acids to omit from sampling.
                                     
     Returns:
         str: A random sequence of amino acids.
     """
     if probabilities is None:
         probabilities = aa_probs.IDRProbs
+    if exclude_aas:
+        excluded = set(exclude_aas)
+        probabilities = {aa: value for aa, value in probabilities.items() if aa not in excluded}
     amino_acids = list(probabilities.keys())
-    probabilities = np.array(list(probabilities.values()))
+    probabilities = np.array(list(probabilities.values()), dtype=float)
     
     # Normalize probabilities to ensure they sum to 1
-    probabilities /= probabilities.sum()
+    total = probabilities.sum()
+    if total <= 0:
+        raise GooseInputError('No amino acids with positive sampling weight remain.')
+    probabilities /= total
     
     # Generate random sequence
     sequence = np.random.choice(amino_acids, size=length, p=probabilities)

@@ -5,6 +5,7 @@ from goose.backend_sequence_generation.sequence_by_fractions import FractionBase
 from typing import Dict, List, Optional, Union
 import numpy as np
 from goose.data.defined_aa_classes import aa_classes
+from goose.goose_exceptions import GooseInputError
 
 def get_individual_amino_acid_fractions(
         length: int,
@@ -264,8 +265,13 @@ def create_sequence_by_class(
     if total_specified > 1.0:
         raise ValueError(f"Sum of class fractions ({total_specified:.4f}) exceeds 1.0")
     
-    # Step 1: Fill in remaining classes to ensure fractions sum to 1.0
-    filled_class_fractions = fill_in_remaining_classes(class_fractions, length)
+    # An explicit background distribution fills residues from unspecified
+    # classes. Keep the default class sampler when there is no such override.
+    sample_remaining = bool(remaining_probabilities) and len(specified_fractions) < len(class_fractions)
+    if sample_remaining:
+        filled_class_fractions = {name: value or 0.0 for name, value in class_fractions.items()}
+    else:
+        filled_class_fractions = fill_in_remaining_classes(class_fractions, length)
     
     # Step 2: Convert class fractions to individual amino acid fractions
     aa_fractions = get_individual_amino_acid_fractions(
@@ -281,10 +287,16 @@ def create_sequence_by_class(
         histidine_fraction=filled_class_fractions['histidine']
     )
     
+    if sample_remaining:
+        aa_fractions = {aa: aa_fractions[aa] for name in specified_fractions for aa in aa_classes[name]}
+
     # Step 3: Generate sequences using FractionBasedSequenceGenerator
     # Normalize fractions to handle potential floating point precision issues
     aa_fractions_sum = sum(aa_fractions.values())
-    if abs(aa_fractions_sum - 1.0) > 1e-12:
+    if sample_remaining and aa_fractions_sum < 1.0 - 1e-12:
+        if not any(weight > 0 for aa, weight in remaining_probabilities.items() if aa not in aa_fractions):
+            raise GooseInputError('No positive remaining probability is assigned to an unspecified amino acid class.')
+    elif abs(aa_fractions_sum - 1.0) > 1e-12:
         for aa in aa_fractions:
             if aa_fractions[aa] > 0:
                 aa_fractions[aa] = aa_fractions[aa] / aa_fractions_sum

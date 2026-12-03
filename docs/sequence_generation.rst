@@ -89,6 +89,13 @@ The only required argument is the length, which must be between the minimum and 
      - ``'unbiased'``: Equal probabilities (5%) for all 20 amino acids
      - ``'all'``: Weighted average probabilities across all organisms
 
+   With neither ``FCR`` nor ``NCPR`` specified, the sampler draws all residues
+   from the supplied distribution after exclusions. When charge properties
+   specify the counts, the weights select residue identities within each
+   sign. A required sign with no custom weight uses uniform weights over
+   the allowed residues of that sign. Hydropathy optimization can change the
+   sampled composition.
+
 8. ``metapredict_version``: You can specify the version of MetaPredict you want to use. The default is 3, but you can set it to 2 or 1 if you want to use the older versions.
 
 9. ``max_consecutive_ordered``: Maximum number of consecutive ordered residues allowed in the sequence. Default value comes from the parameters module.
@@ -110,6 +117,14 @@ iterations. For example, ``attempts=1, max_hydropathy_iterations=100,
 max_kappa_iterations=100``. Smaller limits may miss targets that a longer
 search could reach. These limits control iteration counts, not elapsed time.
 Use ``batch_size`` to control the number of starting candidates separately.
+
+When both ``FCR`` and ``NCPR`` fix the charge counts, GOOSE can check short,
+sparsely charged sequences for an unreachable kappa before starting candidate
+generation. It checks all relative charge arrangements for lengths up to 128
+residues with at most 4,096 such arrangements. Equivalently shifted patterns
+are scored once. An unreachable target raises ``GooseFail``
+without consuming the attempt budget. A reachable target still has to pass
+the generation and disorder checks.
 
 
 Examples of sequence generation by properties
@@ -414,6 +429,8 @@ All class fractions should be between 0 and 1. Additional parameters include:
     - Organism-specific: ``'mouse'``, ``'human'``, ``'fly'``, ``'neurospora'``, ``'yeast'``, ``'arabidopsis'``, ``'e_coli'``, ``'worm'``, ``'zebrafish'``, ``'frog'``, ``'dictyostelium'``
     - ``'unbiased'``: Equal probabilities (5%) for all 20 amino acids
     - ``'all'``: Weighted average probabilities across all organisms
+
+  GOOSE applies these probabilities only to residues in unspecified classes.
 
 Examples of Sequence Generation by Fractions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -883,9 +883,10 @@ def variant(sequence,
         - 'change_dimensions': Change sequence dimensions (Rg/Re)
     
     **kwargs : dict
-        Additional parameters specific to the variant type. Common parameters include:
-        
-        General parameters:
+        Additional parameters depend on the variant type.
+
+        **General parameters**
+
         - num_attempts (int): Number of attempts to generate variant (default: 100)
         - strict_disorder (bool): Whether to use strict disorder checking (default: False)
         - disorder_cutoff (float): Disorder cutoff threshold (default: from parameters)
@@ -893,7 +894,8 @@ def variant(sequence,
         - hydropathy_tolerance (float): Hydropathy tolerance (default: from parameters)
         - kappa_tolerance (float): Kappa tolerance (default: from parameters)
         
-        Variant-specific parameters:
+        **Variant-specific parameters**
+
         - shuffle_regions (list): Regions to shuffle (tuple pairs of start/end positions)
         - excluded_regions (list): Regions to exclude from shuffling
         - target_residues (list): Specific residues to target
@@ -906,6 +908,14 @@ def variant(sequence,
         - target_hydropathy (float): Target hydropathy value
         - target_FCR (float): Target FCR value
         - target_NCPR (float): Target NCPR value
+        - max_kappa_iterations (int or None): Kappa iterations per attempt for
+          'change_ncpr_constant_class' (default: 100)
+        - min_kappa_fcr (float): Minimum FCR in both the input and rounded variant
+          charge composition for kappa preservation in 'change_ncpr_constant_class' (default: 0.10)
+        - min_kappa_charge_balance (float): Minimum FCR - abs(NCPR) in both charge
+          compositions for kappa preservation in 'change_ncpr_constant_class' (default: 0.05)
+        - preserve_kappa (bool): Preserve kappa when eligible in
+          'change_ncpr_constant_class' (default: True)
         - target_kappa (float): Target kappa value
         - rg_or_re (str): Whether to optimize 'rg' or 're'
         - num_dim_attempts (int): Number of dimensional optimization attempts
@@ -1019,7 +1029,9 @@ def variant(sequence,
         'constant_properties_and_class_by_order': ('constant_properties_and_class_by_order', []),
         'change_hydropathy_constant_class': ('change_hydropathy_constant_class', ['target_hydropathy']),
         'change_fcr_minimize_class_changes': ('change_fcr_minimize_class_changes', ['target_FCR']),
-        'change_ncpr_constant_class': ('change_ncpr_constant_class', ['target_NCPR']),
+        'change_ncpr_constant_class': ('change_ncpr_constant_class', ['target_NCPR'],
+                                       ['max_kappa_iterations', 'min_kappa_fcr',
+                                        'min_kappa_charge_balance', 'preserve_kappa']),
         'change_kappa': ('change_kappa', ['target_kappa']),
         'change_properties_minimize_differences': ('change_properties_minimze_differences', [], ['target_hydropathy', 'target_kappa', 'target_FCR', 'target_NCPR']),
         'change_any_properties': ('change_any_properties', [], ['target_FCR', 'target_NCPR', 'target_kappa', 'target_hydropathy']),
@@ -1049,20 +1061,29 @@ def variant(sequence,
         if param in kwargs:
             method_args[param] = kwargs[param]
     
+    method = getattr(generator, method_name, None)
+    if method is None:
+        raise goose_exceptions.GooseInputError(f'Method {method_name} not found in VariantGenerator')
+
     # Call the appropriate backend method and handle potential errors
     try:
-        method = getattr(generator, method_name)
         result = method(**method_args)
         
         # Check if variant generation failed
         if result is None:
+            if variant_type == 'change_ncpr_constant_class':
+                budget = ('num_attempts or max_kappa_iterations'
+                          if method_args.get('preserve_kappa', True) else 'num_attempts')
+                raise goose_exceptions.GooseFail(
+                    f'Failed to generate an NCPR variant after {common_params["num_attempts"]} attempts. '
+                    f'Adjust target_NCPR or the disorder criteria, or increase {budget}.'
+                )
             raise goose_exceptions.GooseFail(f'Failed to generate variant of type {variant_type}. Try adjusting parameters or increasing num_attempts.')
         
         return result
         
-    except AttributeError:
-        # This should not happen if method_dispatch is correct, but catch it just in case
-        raise goose_exceptions.GooseInputError(f'Method {method_name} not found in VariantGenerator')
+    except (goose_exceptions.GooseInputError, goose_exceptions.GooseFail):
+        raise
     except Exception as e:
         # Catch any other errors from the backend and re-raise as GooseFail
-        raise goose_exceptions.GooseFail(f'Error generating variant: {str(e)}')
+        raise goose_exceptions.GooseFail(f'Error generating variant: {e}') from e

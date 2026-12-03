@@ -12,6 +12,7 @@ from typing import List, Dict, Optional
 from dataclasses import dataclass
 
 from goose.backend.parameters import calculate_max_charge
+from goose.goose_exceptions import GooseInputError
 
 # Constants
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWY"
@@ -47,9 +48,8 @@ class SequenceParameters:
         Calculate the maximum fraction of charged residues based on target hydropathy.
             This was empirically determined...
         """
-        return calculate_max_charge(length,
-                                    target_hydropathy,
-                                    net_charge=net_charge,
+        return calculate_max_charge(length, target_hydropathy,
+                                    net_charge=None if net_charge is None else net_charge * length,
                                     empirical=empirical)
 
 
@@ -192,6 +192,14 @@ class SequenceGenerator:
         else:
             reset_ncpr=False
 
+        # If the hydropathy is specified, the max FCR values are the same for every sequence 
+        # because the length, hydropathy, and NCPR used to calculate them do not change. 
+        # This means we only need to calculate them for the first sequence.
+        max_fcr_values = None
+        # If we are not using weighted probabilities, the probabilities are the same 
+        # for every sequence, so we only need to make the list of probabilities once.
+        unweighted_probs_list = None
+
         # iterate over the number of sequences and generate the parameters for each sequence
         for _ in range(num_sequences):
             if reset_hydro==True:
@@ -205,21 +213,25 @@ class SequenceGenerator:
             # If hydropathy is specified, calculate other parameters based on it
             if hydropathy is not None:
                 # get max FCR, thereotical and empirical
-                max_fcr_theoretical = SequenceParameters._calculate_max_fcr(
-                        length=length,
-                        target_hydropathy=hydropathy,
-                        net_charge=ncpr,
-                        empirical=False
-                    )
-                max_fcr_empirical = SequenceParameters._calculate_max_fcr(
-                        length=length,
-                        target_hydropathy=hydropathy,
-                        net_charge=ncpr,
-                        empirical=True
-                    )
+                if max_fcr_values is None:
+                    max_fcr_theoretical = SequenceParameters._calculate_max_fcr(
+                            length=length,
+                            target_hydropathy=hydropathy,
+                            net_charge=ncpr,
+                            empirical=False
+                        )
+                    max_fcr_empirical = SequenceParameters._calculate_max_fcr(
+                            length=length,
+                            target_hydropathy=hydropathy,
+                            net_charge=ncpr,
+                            empirical=True
+                        )
+                    max_fcr_values = (max_fcr_theoretical, max_fcr_empirical)
+                else:
+                    max_fcr_theoretical, max_fcr_empirical = max_fcr_values
                 
                 # Validate provided FCR against hydropathy constraints
-                if fcr is not None and fcr > max_fcr_theoretical:
+                if fcr is not None and fcr > max_fcr_theoretical + 1e-12:
                     raise ValueError(f"FCR {fcr} exceeds maximum allowed FCR {max_fcr_theoretical:.3f} for hydropathy {hydropathy}")
 
                 # have max FCR already calculated. Just need to get min FCR and NCPR
@@ -282,7 +294,9 @@ class SequenceGenerator:
                 )
                 probs_list = [(probs[aa] if aa not in exclude_residues else 0.0) for aa in range(0,20)]
             else:
-                probs_list = [(self.chosen_probabilities[aa] if aa not in exclude_residues else 0.0) for aa in range(0,20)]
+                if unweighted_probs_list is None:
+                    unweighted_probs_list = [(self.chosen_probabilities[aa] if aa not in exclude_residues else 0.0) for aa in range(0,20)]
+                probs_list = unweighted_probs_list
             
             # Get charged residues counts
             pos, neg = SequenceParameters._calculate_charged_residues(fcr, ncpr, length)
@@ -480,60 +494,21 @@ class SequenceGenerator:
         sequences_array=None
 
         if specific_probabilities is not None:
-            # make sure that all amino acids are in the specific probabilities
-            aa_to_int={'A': 0, 'C': 1, 'D': 2, 'E': 3, 'F': 4, 'G': 5, 'H': 6, 'I': 7, 'K': 8, 'L': 9, 'M': 10, 'N': 11, 'P': 12, 'Q': 13, 'R': 14, 'S': 15, 'T': 16, 'V': 17, 'W': 18, 'Y': 19}
-            int_to_aa={0: 'A', 1: 'C', 2: 'D', 3: 'E', 4: 'F', 5: 'G', 6: 'H', 7: 'I', 8: 'K', 9: 'L', 10: 'M', 11: 'N', 12: 'P', 13: 'Q', 14: 'R', 15: 'S', 16: 'T', 17: 'V', 18: 'W', 19: 'Y'}
-            final_probs={}
-            # check if the specific probabilities are in the aa_to_int dictionary
-            if list(specific_probabilities.keys())[0] in list(aa_to_int.keys()):
-                for aa in aa_to_int:
-                    if aa not in exclude_residues:
-                        if aa in specific_probabilities.keys():
-                            final_probs[aa_to_int[aa]] = specific_probabilities[aa]    
-                        # otherwise set to 0
-                        else:
-                            final_probs[aa_to_int[aa]] = 0.0
-                    else:
-                        final_probs[aa_to_int[aa]] = 0.0
+            weights = np.array([
+                specific_probabilities.get(aa, specific_probabilities.get(index, 0.0))
+                if aa not in exclude_residues else 0.0
+                for index, aa in enumerate(AMINO_ACIDS)
+            ], dtype=float)
+            if not np.all(np.isfinite(weights)) or np.any(weights < 0):
+                raise GooseInputError('Custom probabilities must be finite and nonnegative.')
+            total = weights.sum()
+            if total <= 0:
+                raise GooseInputError('No amino acids with positive custom probability remain.')
+            if fcr is None and ncpr is None and self.fcr is None and self.ncpr is None:
+                sequences_array = np.random.choice(20, size=(num_sequences, length), p=weights / total)
             else:
-                for aa in int_to_aa:
-                    if int_to_aa[aa] not in exclude_residues:
-                        if aa in specific_probabilities.keys():
-                            final_probs[aa] = specific_probabilities[aa]
-                        # otherwise set to 0
-                        else:
-                            final_probs[aa] = 0.0
-                    else:
-                        final_probs[aa] = 0.0
-            # now set specific_probabilities to final_probs
-            specific_probabilities = final_probs
+                probabilities = np.broadcast_to(weights, (num_sequences, len(weights)))
 
-            # Always set charged residue probabilities to 0.0 since charged residues
-            # are selected directly and not from the probability distribution
-            # D=2, E=3, K=8, R=14
-            for aa in [2, 3, 8, 14]:
-                specific_probabilities[aa] = 0.0
-            # now make sure probabilities sum to 1.0
-            total = sum(specific_probabilities.values())
-            for aa in specific_probabilities.keys():
-                specific_probabilities[aa] = specific_probabilities[aa]/total
-            
-            # get the probabilities
-            probs_list = [specific_probabilities[aa] for aa in range(0,20)]
-            # get the probabilities for the sequences
-            probabilities = np.array([probs_list for _ in range(num_sequences)])
-
-            # if specific probabilities is not None and FCR, NCPR, and hydropathy are None, we want to
-            # just generate sequences using the specific probabilities
-            # Create 2D array where rows are sequences and columns are positions
-            if fcr is None and ncpr is None and hydropathy is None:
-                # Generate random indices for amino acids based on probabilities
-                sequences_array = np.random.choice(
-                    20, 
-                    size=(num_sequences, length), 
-                    p=probabilities[0]
-                )
-            
         # if we didn't make the sequences just using the specific probabilities...
         if sequences_array is None:
             # Generate parameters for the batch
@@ -549,6 +524,25 @@ class SequenceGenerator:
                     num_sequences=num_sequences,
                     exclude_residues=exclude_residues
                 )
+
+            excluded_indices = {self.aa_to_int[aa] for aa in exclude_residues}
+            local_positive_indices = [aa for aa in self.positive_indices if aa not in excluded_indices]
+            local_negative_indices = [aa for aa in self.negative_indices if aa not in excluded_indices]
+
+            # If neither charge property was requested, let the available
+            # residues determine the sign of the sampled charges.
+            if fcr is None and ncpr is None and self.fcr is None and self.ncpr is None:
+                if not local_positive_indices:
+                    num_negative = num_negative + num_positive
+                    num_positive = np.zeros_like(num_positive)
+                if not local_negative_indices:
+                    if local_positive_indices:
+                        num_positive = num_positive + num_negative
+                    num_negative = np.zeros_like(num_negative)
+            if np.any(num_positive > 0) and not local_positive_indices:
+                raise ValueError('Cannot generate positively charged residues: all positive residues are excluded')
+            if np.any(num_negative > 0) and not local_negative_indices:
+                raise ValueError('Cannot generate negatively charged residues: all negative residues are excluded')
 
             # Create 2D array where rows are sequences and columns are positions
             sequences_array = np.zeros((num_sequences, length), dtype=int)
@@ -575,25 +569,21 @@ class SequenceGenerator:
                 
                 sequences_array[i] = seq
 
-            # Create local copies of charge indices for this method
-            local_positive_indices = self.positive_indices.copy()
-            local_negative_indices = self.negative_indices.copy()
-            
-            # Handle excluded charged residues by creating restricted sets
-            if 'E' in exclude_residues:
-                local_negative_indices = np.array([2])  # Only D
-            if 'D' in exclude_residues:
-                local_negative_indices = np.array([3])  # Only E
-            if 'R' in exclude_residues:
-                local_positive_indices = np.array([8])  # Only K
-            if 'K' in exclude_residues:
-                local_positive_indices = np.array([14])  # Only R
-            
-            # Validate that we have available residues for required charges
-            if np.any(num_positive > 0) and len(local_positive_indices) == 0:
-                raise ValueError("Cannot generate positively charged residues: all positive residues are excluded")
-            if np.any(num_negative > 0) and len(local_negative_indices) == 0:
-                raise ValueError("Cannot generate negatively charged residues: all negative residues are excluded")
+            # An explicit charge constraint sets the number of residues per sign.
+            # Use any custom weight within a sign to choose those residues.
+            positive_weights = negative_weights = None
+            if specific_probabilities is not None:
+                pos_weights = weights[local_positive_indices]
+                neg_weights = weights[local_negative_indices]
+                if pos_weights.sum() > 0:
+                    positive_weights = pos_weights / pos_weights.sum()
+                if neg_weights.sum() > 0:
+                    negative_weights = neg_weights / neg_weights.sum()
+
+            # Convert the charged residue indices to arrays once here so that
+            # np.random.choice does not need to convert the lists for every sequence.
+            local_positive_array = np.array(local_positive_indices)
+            local_negative_array = np.array(local_negative_indices)
 
             # Now fill in the actual amino acids based on charge patterns
             for i in range(num_sequences):
@@ -603,28 +593,32 @@ class SequenceGenerator:
                 neutral_mask = sequences_array[i] == 0
 
                 # Fill positive positions with positive amino acids
-                pos_count = np.sum(pos_mask)
+                # np.count_nonzero is faster than np.sum for counting the True values in a mask
+                pos_count = np.count_nonzero(pos_mask)
                 if pos_count > 0:
                     sequences_array[i, pos_mask] = np.random.choice(
-                        local_positive_indices, size=pos_count
+                        local_positive_array, size=pos_count, p=positive_weights
                     )
                     
                 # Fill negative positions with negative amino acids
-                neg_count = np.sum(neg_mask)
+                neg_count = np.count_nonzero(neg_mask)
                 if neg_count > 0:
                     sequences_array[i, neg_mask] = np.random.choice(
-                        local_negative_indices, size=neg_count
+                        local_negative_array, size=neg_count, p=negative_weights
                     )
                     
                 # Fill neutral positions using probability distribution
-                neutral_count = np.sum(neutral_mask)
+                neutral_count = np.count_nonzero(neutral_mask)
                 if neutral_count > 0:
                     # Get probabilities for this sequence
                     probs = probabilities[i]
                     
                     # Extract and normalize probabilities for uncharged amino acids
-                    uncharged_probs = np.array([probs[idx] for idx in self.uncharged_residues_indices])
-                    uncharged_probs = uncharged_probs / np.sum(uncharged_probs)
+                    uncharged_probs = probs[self.uncharged_residues_indices]
+                    neutral_weight = uncharged_probs.sum()
+                    if neutral_weight <= 0:
+                        raise GooseInputError('Neutral positions require an uncharged amino acid with positive weight.')
+                    uncharged_probs = uncharged_probs / neutral_weight
                     
                     # Choose neutral amino acids based on probabilities
                     neutral_choices = np.random.choice(
@@ -640,7 +634,8 @@ class SequenceGenerator:
         
         # Convert integer arrays to amino acid sequences using vectorized join
         if convert_to_amino_acids:
-            sequences = np.array([''.join(self.int_to_aa[aa] for aa in seq) for seq in sequences_array])
+            # converting each sequence to a list first is faster than iterating over the numpy array directly
+            sequences = np.array([''.join([self.int_to_aa[aa] for aa in seq]) for seq in sequences_array.tolist()])
         else:
             sequences = sequences_array
         

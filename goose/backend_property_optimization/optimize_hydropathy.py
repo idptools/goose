@@ -17,6 +17,26 @@ from goose.backend_property_calculation.calculate_properties_batch import calcul
 from goose.backend_property_calculation.calculate_properties_single_sequence import sequence_to_array, array_to_sequence, calculate_hydropathy_single_sequence
 from goose.data.defined_aa_classes import aa_class_indices
 
+#-=-=-=-=- Constants used for hydropathy optimization -=-=-=-=-=-
+# These are defined once here so they are not rebuilt every time
+# a hydropathy optimization function is called.
+
+# Hydropathy scale constants
+HYDROPATHY_SCALE = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
+                        0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
+
+# Amino acid mappings
+AA_TO_INT = {'A': 0, 'C': 1, 'D': 2, 'E': 3, 'F': 4, 'G': 5, 'H': 6, 'I': 7, 
+            'K': 8, 'L': 9, 'M': 10, 'N': 11, 'P': 12, 'Q': 13, 'R': 14, 
+            'S': 15, 'T': 16, 'V': 17, 'W': 18, 'Y': 19}
+
+# Precomputed replacement options for each amino acid when no residues are excluded.
+# aa -> (increase_options, decrease_options)
+# options if charged residues can be modified
+BETTER_OPTIONS = {0: (np.array([ 1, 4, 7, 9, 10, 17]), np.array([ 2, 3, 5, 6, 8, 11, 12, 13, 14, 15, 16, 18, 19])), 1: (np.array([ 4, 7, 9, 17]), np.array([ 0, 2, 3, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 2: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 3: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 4: (np.array([ 7, 9, 17]), np.array([ 0, 1, 2, 3, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 5: (np.array([ 0, 1, 4, 7, 9, 10, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 15, 16, 18, 19])), 6: (np.array([ 0, 1, 4, 5, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 2, 3, 8, 11, 13, 14])), 7: (np.array([], dtype=np.int8), np.array([ 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])), 8: (np.array([ 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([14])), 9: (np.array([ 7, 17]), np.array([ 0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 10: (np.array([ 1, 4, 7, 9, 17]), np.array([ 0, 2, 3, 5, 6, 8, 11, 12, 13, 14, 15, 16, 18, 19])), 11: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 12: (np.array([ 0, 1, 4, 5, 7, 9, 10, 15, 16, 17, 18, 19]), np.array([ 2, 3, 6, 8, 11, 13, 14])), 13: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 14: (np.array([ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 15: (np.array([ 0, 1, 4, 5, 7, 9, 10, 16, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 18, 19])), 16: (np.array([ 0, 1, 4, 5, 7, 9, 10, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 15, 18, 19])), 17: (np.array([7]), np.array([ 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 18: (np.array([ 0, 1, 4, 5, 7, 9, 10, 15, 16, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 19])), 19: (np.array([ 0, 1, 4, 5, 7, 9, 10, 15, 16, 17, 18]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14]))}
+# options if charged residues are preserved
+BETTER_OPTIONS_PRESERVE_CHARGED = {0: (np.array([ 1,  4,  7,  9, 10, 17]), np.array([ 5,  6, 11, 12, 13, 15, 16, 18, 19])), 1: (np.array([ 4,  7,  9, 17]), np.array([ 0,  5,  6, 10, 11, 12, 13, 15, 16, 18, 19])), 2: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 3: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 4: (np.array([ 7,  9, 17]), np.array([ 0,  1,  5,  6, 10, 11, 12, 13, 15, 16, 18, 19])), 5: (np.array([ 0,  1,  4,  7,  9, 10, 17]), np.array([ 6, 11, 12, 13, 15, 16, 18, 19])), 6: (np.array([ 0,  1,  4,  5,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([11, 13])), 7: (np.array([], dtype=np.int8), np.array([ 0,  1,  4,  5,  6,  9, 10, 11, 12, 13, 15, 16, 17, 18, 19])), 8: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 9: (np.array([ 7, 17]), np.array([ 0,  1,  4,  5,  6, 10, 11, 12, 13, 15, 16, 18, 19])), 10: (np.array([ 1,  4,  7,  9, 17]), np.array([ 0,  5,  6, 11, 12, 13, 15, 16, 18, 19])), 11: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 12: (np.array([ 0,  1,  4,  5,  7,  9, 10, 15, 16, 17, 18, 19]), np.array([ 6, 11, 13])), 13: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 14: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 15: (np.array([ 0,  1,  4,  5,  7,  9, 10, 16, 17]), np.array([ 6, 11, 12, 13, 18, 19])), 16: (np.array([ 0,  1,  4,  5,  7,  9, 10, 17]), np.array([ 6, 11, 12, 13, 15, 18, 19])), 17: (np.array([7]), np.array([ 0,  1,  4,  5,  6,  9, 10, 11, 12, 13, 15, 16, 18, 19])), 18: (np.array([ 0,  1,  4,  5,  7,  9, 10, 15, 16, 17]), np.array([ 6, 11, 12, 13, 19])), 19: (np.array([ 0,  1,  4,  5,  7,  9, 10, 15, 16, 17, 18]), np.array([ 6, 11, 12, 13]))}
+
 #-=-=-=-=- General hydropathy optimization function -=-=-=-=-=-
 
 def optimize_hydropathy(
@@ -64,10 +84,6 @@ def optimize_hydropathy(
     List[str]
         Optimized sequences with hydropathy values close to the target.
     """
-    # Hydropathy scale constants
-    HYDROPATHY_SCALE = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
-                            0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
-
     if need_to_convert_seqs:    # Convert input to proper format
         if isinstance(sequences, str):
             sequences = [sequences]
@@ -84,15 +100,10 @@ def optimize_hydropathy(
     else:
         return_when_num_hit = len(sequences)
     
-    # Create amino acid mappings
-    aa_to_int = {'A': 0, 'C': 1, 'D': 2, 'E': 3, 'F': 4, 'G': 5, 'H': 6, 'I': 7, 
-                'K': 8, 'L': 9, 'M': 10, 'N': 11, 'P': 12, 'Q': 13, 'R': 14, 
-                'S': 15, 'T': 16, 'V': 17, 'W': 18, 'Y': 19}
-    
     # Process exclude_residues parameter
     excluded_indices = set()
     if exclude_residues is not None:
-        excluded_indices = set(aa_to_int[aa] for aa in exclude_residues if aa in aa_to_int)
+        excluded_indices = set(AA_TO_INT[aa] for aa in exclude_residues if aa in AA_TO_INT)
     
     # get num and length
     n_sequences, seq_length = seq_matrices.shape
@@ -104,10 +115,11 @@ def optimize_hydropathy(
     forbidden_indices = charged_indices.union(excluded_indices)
     
     # determine better options for each amino acid. 
+    # if no residues are excluded, use the precomputed options
     if preserve_charged==False and len(excluded_indices) == 0:
-        better_options = {0: (np.array([ 1, 4, 7, 9, 10, 17]), np.array([ 2, 3, 5, 6, 8, 11, 12, 13, 14, 15, 16, 18, 19])), 1: (np.array([ 4, 7, 9, 17]), np.array([ 0, 2, 3, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 2: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 3: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 4: (np.array([ 7, 9, 17]), np.array([ 0, 1, 2, 3, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 5: (np.array([ 0, 1, 4, 7, 9, 10, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 15, 16, 18, 19])), 6: (np.array([ 0, 1, 4, 5, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 2, 3, 8, 11, 13, 14])), 7: (np.array([], dtype=np.int8), np.array([ 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])), 8: (np.array([ 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([14])), 9: (np.array([ 7, 17]), np.array([ 0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 10: (np.array([ 1, 4, 7, 9, 17]), np.array([ 0, 2, 3, 5, 6, 8, 11, 12, 13, 14, 15, 16, 18, 19])), 11: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 12: (np.array([ 0, 1, 4, 5, 7, 9, 10, 15, 16, 17, 18, 19]), np.array([ 2, 3, 6, 8, 11, 13, 14])), 13: (np.array([ 0, 1, 4, 5, 6, 7, 9, 10, 12, 15, 16, 17, 18, 19]), np.array([ 8, 14])), 14: (np.array([ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 15: (np.array([ 0, 1, 4, 5, 7, 9, 10, 16, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 18, 19])), 16: (np.array([ 0, 1, 4, 5, 7, 9, 10, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 15, 18, 19])), 17: (np.array([7]), np.array([ 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19])), 18: (np.array([ 0, 1, 4, 5, 7, 9, 10, 15, 16, 17]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14, 19])), 19: (np.array([ 0, 1, 4, 5, 7, 9, 10, 15, 16, 17, 18]), np.array([ 2, 3, 6, 8, 11, 12, 13, 14]))}
+        better_options = BETTER_OPTIONS
     elif preserve_charged==True and len(excluded_indices) == 0:
-        better_options = {0: (np.array([ 1,  4,  7,  9, 10, 17]), np.array([ 5,  6, 11, 12, 13, 15, 16, 18, 19])), 1: (np.array([ 4,  7,  9, 17]), np.array([ 0,  5,  6, 10, 11, 12, 13, 15, 16, 18, 19])), 2: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 3: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 4: (np.array([ 7,  9, 17]), np.array([ 0,  1,  5,  6, 10, 11, 12, 13, 15, 16, 18, 19])), 5: (np.array([ 0,  1,  4,  7,  9, 10, 17]), np.array([ 6, 11, 12, 13, 15, 16, 18, 19])), 6: (np.array([ 0,  1,  4,  5,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([11, 13])), 7: (np.array([], dtype=np.int8), np.array([ 0,  1,  4,  5,  6,  9, 10, 11, 12, 13, 15, 16, 17, 18, 19])), 8: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 9: (np.array([ 7, 17]), np.array([ 0,  1,  4,  5,  6, 10, 11, 12, 13, 15, 16, 18, 19])), 10: (np.array([ 1,  4,  7,  9, 17]), np.array([ 0,  5,  6, 11, 12, 13, 15, 16, 18, 19])), 11: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 12: (np.array([ 0,  1,  4,  5,  7,  9, 10, 15, 16, 17, 18, 19]), np.array([ 6, 11, 13])), 13: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 12, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 14: (np.array([ 0,  1,  4,  5,  6,  7,  9, 10, 11, 12, 13, 15, 16, 17, 18, 19]), np.array([], dtype=np.int8)), 15: (np.array([ 0,  1,  4,  5,  7,  9, 10, 16, 17]), np.array([ 6, 11, 12, 13, 18, 19])), 16: (np.array([ 0,  1,  4,  5,  7,  9, 10, 17]), np.array([ 6, 11, 12, 13, 15, 18, 19])), 17: (np.array([7]), np.array([ 0,  1,  4,  5,  6,  9, 10, 11, 12, 13, 15, 16, 18, 19])), 18: (np.array([ 0,  1,  4,  5,  7,  9, 10, 15, 16, 17]), np.array([ 6, 11, 12, 13, 19])), 19: (np.array([ 0,  1,  4,  5,  7,  9, 10, 15, 16, 17, 18]), np.array([ 6, 11, 12, 13]))}
+        better_options = BETTER_OPTIONS_PRESERVE_CHARGED
     else:
         better_options = {}  # aa -> (increase_options, decrease_options)
         for aa in range(20):
@@ -130,9 +142,17 @@ def optimize_hydropathy(
     
     # Precompute mutable positions for each sequence  
     mutable_positions_cache = {}
+    if preserve_charged:
+        # get the charged residues (D, E, K, R) for all sequences at once
+        charged_mask = (
+            (seq_matrices == 2) |  # D
+            (seq_matrices == 3) |  # E
+            (seq_matrices == 8) |  # K
+            (seq_matrices == 14)   # R
+        )
     for seq_idx in range(n_sequences):
         if preserve_charged:
-            mutable_pos = np.where(~np.isin(seq_matrices[seq_idx], list(charged_indices)))[0]
+            mutable_pos = np.where(~charged_mask[seq_idx])[0]
         else:
             mutable_pos = np.arange(seq_length)
         mutable_positions_cache[seq_idx] = mutable_pos
@@ -315,10 +335,6 @@ def optimize_hydropathy_within_class(
     List[str]
         Optimized sequences with hydropathy values close to target
     """
-    # Hydropathy scale constants (same order as AA_TO_INT)
-    HYDROPATHY_SCALE = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
-                                0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
-
     # Convert input to proper format
     if isinstance(sequences, str):
         sequences = [sequences for _ in range(min_batch_size)]
@@ -331,11 +347,6 @@ def optimize_hydropathy_within_class(
             return_when_num_hit = len(sequences)        
     else:
         return_when_num_hit = len(sequences)
-    
-    # Create amino acid mappings
-    aa_to_int = {'A': 0, 'C': 1, 'D': 2, 'E': 3, 'F': 4, 'G': 5, 'H': 6, 'I': 7, 
-                'K': 8, 'L': 9, 'M': 10, 'N': 11, 'P': 12, 'Q': 13, 'R': 14, 
-                'S': 15, 'T': 16, 'V': 17, 'W': 18, 'Y': 19}
     
     # Define amino acid classes (using indices)
     aa_classes = {
@@ -374,7 +385,6 @@ def optimize_hydropathy_within_class(
     
     # Convert sequences to matrices
     seq_matrices = sequences_to_matrices(sequences)
-    n_sequences, seq_length = seq_matrices.shape
     
     # Precompute replacement options for each amino acid within its class
     within_class_options = {}  # aa -> (increase_options, decrease_options)
@@ -392,86 +402,25 @@ def optimize_hydropathy_within_class(
                         if HYDROPATHY_SCALE[i] < current_hydro]
         
         within_class_options[aa] = (np.array(increase_opts), np.array(decrease_opts))
+
+    can_increase = np.array([len(options[0]) > 0 for options in within_class_options.values()])
+    can_decrease = np.array([len(options[1]) > 0 for options in within_class_options.values()])
     
-    # Calculate initial hydropathy and track completed sequences
     current_hydro = calculate_hydropathy_batch(seq_matrices)
-    completed_sequences = set()
-    
-    # Precompute mutable positions for each sequence (all positions are mutable within class)
-    mutable_positions_cache = {}
-    for seq_idx in range(n_sequences):
-        # All positions are potentially mutable, but effectiveness depends on class options
-        mutable_positions_cache[seq_idx] = np.arange(seq_length)
-    
-    # Main optimization loop with smart early termination
-    for iteration in range(max_iterations):
-        # Check convergence
+
+    for _ in range(max_iterations):
         delta = current_hydro - target_hydropathy
         within_tolerance_mask = np.abs(delta) <= hydropathy_tolerance
-        
-        # Update completed sequences
-        newly_completed = set(np.where(within_tolerance_mask)[0]) - completed_sequences
-        completed_sequences.update(newly_completed)
-        
-        # Early termination
-        if len(completed_sequences) >= return_when_num_hit:
+        if np.count_nonzero(within_tolerance_mask) >= return_when_num_hit:
             break
-            
-        # Get sequences that still need work
-        active_sequences = [i for i in range(n_sequences) if i not in completed_sequences]
-        if not active_sequences:
-            break
-            
-        # Process only active sequences
-        sequences_to_recalc = set()
-        
-        for seq_idx in active_sequences:
-            current_delta = delta[seq_idx]
-            
-            # Skip if already within tolerance
-            if abs(current_delta) <= hydropathy_tolerance:
+
+        sequences_to_recalc = []
+        for seq_idx in np.flatnonzero(~within_tolerance_mask):
+            need_increase = delta[seq_idx] < -hydropathy_tolerance
+            available = can_increase if need_increase else can_decrease
+            effective_positions = np.flatnonzero(available[seq_matrices[seq_idx]])
+            if not len(effective_positions):
                 continue
-                
-            mutable_pos = mutable_positions_cache[seq_idx]
-            if len(mutable_pos) == 0:
-                continue
-                
-            # Determine direction needed
-            need_increase = current_delta < -hydropathy_tolerance
-            
-            # Find positions that can actually be modified in the desired direction
-            # The key fix: we need to check if ANY amino acid in the same class
-            # can help move toward the target, not just those above/below current AA
-            effective_positions = []
-            for pos in mutable_pos:
-                current_aa = seq_matrices[seq_idx, pos]
-                current_aa_hydro = HYDROPATHY_SCALE[current_aa]
-                class_members = aa_classes.get(current_aa, [current_aa])
-                
-                # Check if any class member can help move toward target
-                can_help = False
-                for class_member in class_members:
-                    if class_member == current_aa:
-                        continue  # Skip self
-                    
-                    member_hydro = HYDROPATHY_SCALE[class_member]
-                    
-                    if need_increase:
-                        # Need to increase hydropathy: any class member with higher hydropathy helps
-                        if member_hydro > current_aa_hydro:
-                            can_help = True
-                            break
-                    else:
-                        # Need to decrease hydropathy: any class member with lower hydropathy helps
-                        if member_hydro < current_aa_hydro:
-                            can_help = True
-                            break
-                
-                if can_help:
-                    effective_positions.append(pos)
-            
-            if not effective_positions:
-                continue  # No effective modifications possible for this sequence
                 
             # Select positions to modify
             num_to_modify = min(batch_size, len(effective_positions))
@@ -483,15 +432,13 @@ def optimize_hydropathy_within_class(
                 
                 candidates = increase_opts if need_increase else decrease_opts
                 
-                if len(candidates) > 0:
-                    replacement = np.random.choice(candidates)
-                    seq_matrices[seq_idx, pos] = replacement
-                    sequences_to_recalc.add(seq_idx)
+                seq_matrices[seq_idx, pos] = np.random.choice(candidates)
+            sequences_to_recalc.append(seq_idx)
         
-        # Recalculate hydropathy only for modified sequences
-        if sequences_to_recalc:
-            modified_indices = np.array(list(sequences_to_recalc))
-            current_hydro[modified_indices] = calculate_hydropathy_batch(seq_matrices[modified_indices])
+        # Stop if no active sequence has a legal move toward the target.
+        if not sequences_to_recalc:
+            break
+        current_hydro[sequences_to_recalc] = calculate_hydropathy_batch(seq_matrices[sequences_to_recalc])
     
     # Final filtering if needed
     if only_return_within_tolerance:
@@ -571,6 +518,11 @@ def optimize_hydropathy_minimal_changes(input_sequence, target_hydropathy, max_i
         current_distance = abs(current_hydro - target_hydro)
         
         # First pass: Find all possible substitutions and their resulting distances
+        # The substitutions that improve the hydropathy (and their resulting distances) only
+        # depend on the amino acid at a position, not on the position itself. This means
+        # we only need to calculate them once for each amino acid in the sequence.
+        improving_substitutions = {}
+        
         for pos in range(sequence_length):
             if pos in excluded_positions:
                 continue
@@ -580,27 +532,36 @@ def optimize_hydropathy_minimal_changes(input_sequence, target_hydropathy, max_i
             # Skip if amino acid is protected
             if current_aa in charged_residues:
                 continue
-                
-            current_aa_hydro = AA_hydro[current_aa]
             
-            # Try all possible amino acid substitutions
-            for candidate_aa, candidate_hydro in AA_hydro.items():
-                if candidate_aa == current_aa or candidate_aa in charged_residues:
-                    continue
-                    
-                # Calculate resulting hydropathy
-                hydro_change = candidate_hydro - current_aa_hydro
-                new_hydro = current_hydro + (hydro_change / sequence_length)
-                new_distance = abs(new_hydro - target_hydro)
+            # if we haven't seen this amino acid yet, find the substitutions that improve the hydropathy
+            if current_aa not in improving_substitutions:
+                current_aa_hydro = AA_hydro[current_aa]
+                current_aa_substitutions = []
                 
-                # Only consider if it improves (gets closer to target)
-                if new_distance < current_distance:
-                    improvement = current_distance - new_distance
-                    all_substitutions.append((pos, current_aa, candidate_aa, improvement, new_distance))
+                # Try all possible amino acid substitutions
+                for candidate_aa, candidate_hydro in AA_hydro.items():
+                    if candidate_aa == current_aa or candidate_aa in charged_residues:
+                        continue
+                        
+                    # Calculate resulting hydropathy
+                    hydro_change = candidate_hydro - current_aa_hydro
+                    new_hydro = current_hydro + (hydro_change / sequence_length)
+                    new_distance = abs(new_hydro - target_hydro)
                     
-                    # Track the best distance achieved
-                    if new_distance < best_final_distance:
-                        best_final_distance = new_distance
+                    # Only consider if it improves (gets closer to target)
+                    if new_distance < current_distance:
+                        improvement = current_distance - new_distance
+                        current_aa_substitutions.append((candidate_aa, improvement, new_distance))
+                
+                improving_substitutions[current_aa] = current_aa_substitutions
+            
+            # add the substitutions that improve the hydropathy for this position
+            for candidate_aa, improvement, new_distance in improving_substitutions[current_aa]:
+                all_substitutions.append((pos, current_aa, candidate_aa, improvement, new_distance))
+                
+                # Track the best distance achieved
+                if new_distance < best_final_distance:
+                    best_final_distance = new_distance
         
         if not all_substitutions:
             return None
@@ -691,34 +652,48 @@ def optimize_hydropathy_within_class_avoid_original_residues(
     # set mutable residues. Can't change D,E,K,R,H,G,C,P
     mutable_residues=[0, 4, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19]
     
+    # positions that can be changed. These are found the first time they are needed (see below).
+    changeable_positions = None
+    
     current_hydropathy = calculate_hydropathy_single_sequence(variant_seq)
     
     for _ in range(max_iterations):
         if abs(current_hydropathy - target_hydropathy) < hydropathy_tolerance:
             break
         
-        # Find positions that can be changed
-        changeable_positions = [i for i in range(len(variant_seq)) if variant_seq[i] in mutable_residues]
+        # Find positions that can be changed. Residues are only ever replaced 
+        # by a residue in the same class and every residue in the class of a
+        # mutable residue is also mutable. This means the positions that can be
+        # changed stay the same, so we only need to find them once.
+        if changeable_positions is None:
+            changeable_positions = np.where(np.isin(variant_seq, mutable_residues))[0]
+            num_changeable_positions = len(changeable_positions)
+            # residues in the original sequence (set for faster lookups)
+            original_residues = set(original_seq.tolist())
         
-        if not changeable_positions:
+        if num_changeable_positions == 0:
             return ''.join(array_to_sequence(variant_seq))
         
         # Randomly select a position to change
         pos_to_change = np.random.choice(changeable_positions)
         
-        # Find the best replacement amino acid
+        # Find the best replacement amino acid. The error to beat is the error of the
+        # current sequence, so a residue is only replaced if that gets us closer to the target.
         current_aa = variant_seq[pos_to_change]
-        best_hydro_error = np.inf
+        best_hydro_error = abs(current_hydropathy - target_hydropathy)
         
         for aa in aa_class_indices[current_aa]:
-            if aa not in original_seq:  # Avoid original residues
+            if aa not in original_residues:  # Avoid original residues
                 new_seq = variant_seq.copy()
                 new_seq[pos_to_change] = aa
                 new_hydro = calculate_hydropathy_single_sequence(new_seq)
 
                 if abs(new_hydro-target_hydropathy) < best_hydro_error:
                     best_hydro_error = abs(new_hydro - target_hydropathy)
-                    variant_seq = new_seq.copy()
+                    # new_seq is not used again, so no need to copy it
+                    variant_seq = new_seq
+                    # update the current hydropathy so we know when to stop.
+                    current_hydropathy = new_hydro
                     if best_hydro_error < hydropathy_tolerance:
                         # If we found a suitable amino acid, break early
                         break

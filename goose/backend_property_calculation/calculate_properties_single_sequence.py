@@ -5,6 +5,17 @@ represented as an array of integers.
 
 import numpy as np
 
+# from INT back to AA. Defined once here so it is not
+# rebuilt every time an array is converted to a sequence.
+INT_TO_AA = {0: 'A', 1: 'C', 2: 'D', 3: 'E', 4: 'F', 5: 'G', 
+             6: 'H', 7: 'I', 8: 'K', 9: 'L', 10: 'M', 11: 'N', 
+             12: 'P', 13: 'Q', 14: 'R', 15: 'S', 16: 'T', 
+             17: 'V', 18: 'W', 19: 'Y'}
+
+# hydropathy value of each amino acid (same order as INT_TO_AA)
+HYDROPATHY_SCALE = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
+                        0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
+
 def sequence_to_array(sequence: str) -> np.ndarray:
     """
     Convert a protein sequence string to a numpy array of integers.
@@ -43,11 +54,11 @@ def array_to_sequence(seq_array: np.ndarray) -> str:
     str
         Protein sequence as a string.
     """
-    INT_TO_AA = {0: 'A', 1: 'C', 2: 'D', 3: 'E', 4: 'F', 5: 'G', 
-                 6: 'H', 7: 'I', 8: 'K', 9: 'L', 10: 'M', 11: 'N', 
-                 12: 'P', 13: 'Q', 14: 'R', 15: 'S', 16: 'T', 
-                 17: 'V', 18: 'W', 19: 'Y'}
-    # Create a mapping for the integer values to amino acids
+    # Converting a numpy array to a list first is faster than
+    # iterating over the numpy array directly.
+    if isinstance(seq_array, np.ndarray):
+        seq_array = seq_array.tolist()
+    # Map the integer values to amino acids
     return ''.join([INT_TO_AA[aa] for aa in seq_array])
 
 
@@ -63,9 +74,7 @@ def calculate_hydropathy_single_sequence(seq_array: np.ndarray) -> float:
     float
         Hydropathy value of the sequence.
     """
-    hydropathy_index = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
-                            0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
-    return np.mean(hydropathy_index[seq_array])
+    return np.mean(HYDROPATHY_SCALE[seq_array])
 
 
 def calculate_ncpr_single_sequence(seq_array: np.ndarray) -> float:

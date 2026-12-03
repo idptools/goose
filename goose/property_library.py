@@ -20,7 +20,7 @@ __all__ = ['generate_property_library', 'enumerate_property_combinations',
            'generate_class_library', 'enumerate_class_combinations']
 
 from goose import create
-from goose._library_support import LibraryProgress
+from goose._library_support import LibraryProgress, validate_generation_kwargs
 from goose.goose_exceptions import GooseInputError
 from goose.backend import goose_tools
 from goose.backend import parameters
@@ -593,6 +593,8 @@ def enumerate_property_combinations(length,
     # not allow return_all_sequences because the library needs one sequence
     # per call.
     goose_tools.check_valid_kwargs(kwargs, _SEQUENCE_KWARGS)
+    validate_generation_kwargs({name: value for name, value in kwargs.items() if value is not None},
+                               _SEQUENCE_KWARGS)
     goose_tools.check_property_optimization_iterations(kwargs.get('max_hydropathy_iterations'),
                                                       kwargs.get('max_kappa_iterations'))
     sequence_kwargs = dict(kwargs)

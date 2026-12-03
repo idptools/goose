@@ -9,10 +9,19 @@ This works as follows:
     5. If the sequence is disordered, it is returned. If not, the function tries again.
 """
 import random
+from numbers import Real
 from sparrow.protein import Protein
-from goose.backend import parameters
+from goose.backend import goose_tools, parameters
+from goose.goose_exceptions import GooseFail, GooseInputError
 from goose.backend_sequence_generation.sequence_generation import by_properties
-from goose.backend_variant_generation.helper_functions import check_variant_disorder_vectorized, hydropathy_range
+from goose.backend_variant_generation.helper_functions import (
+    charge_compositions_support_kappa,
+    check_variant_disorder_vectorized,
+    count_charge_signs,
+    hydropathy_range,
+    needed_charged_residues,
+    predict_variant_disorder_threshold,
+)
 from goose.backend_variant_generation import variant_sequence_generation as vsg
 
 
@@ -63,7 +72,8 @@ class VariantGenerator:
         self.hydropathy_tolerance = hydropathy_tolerance
         self.kappa_tolerance = kappa_tolerance
     
-    def _check_disorder_and_return(self, input_sequence: str, variant_sequences) -> str:
+    def _check_disorder_and_return(self, input_sequence: str, variant_sequences,
+                                   *, original_disorder_scores=None) -> str:
         """
         Helper method to check disorder and return the first valid sequence.
         
@@ -73,6 +83,8 @@ class VariantGenerator:
             The original input sequence
         variant_sequences : str or list
             The variant sequence(s) to check
+        original_disorder_scores : np.ndarray or None
+            Precomputed reference for relaxed disorder filtering, if available.
             
         Returns
         -------
@@ -85,7 +97,8 @@ class VariantGenerator:
             strict_disorder=self.strict_disorder,
             disorder_cutoff=self.disorder_cutoff,
             metapredict_version=self.metapredict_version,
-            return_best_sequence=False
+            return_best_sequence=False,
+            original_disorder_scores=original_disorder_scores,
         )
         
         if disordered_sequence is None:
@@ -721,9 +734,16 @@ class VariantGenerator:
         
         return None
     
-    def change_ncpr_constant_class(self,
-                             input_sequence: str,
-                             target_NCPR: float) -> str:
+    def change_ncpr_constant_class(
+        self,
+        input_sequence: str,
+        target_NCPR: float,
+        *,
+        max_kappa_iterations: int = None,
+        min_kappa_fcr: float = parameters.NCPR_VARIANT_MIN_KAPPA_FCR,
+        min_kappa_charge_balance: float = parameters.NCPR_VARIANT_MIN_KAPPA_CHARGE_BALANCE,
+        preserve_kappa: bool = True,
+    ) -> str:
         """
         Generate a NCPR class variant of the input sequence.
         
@@ -733,31 +753,86 @@ class VariantGenerator:
             The input sequence to generate a variant from.
         target_NCPR : float
             Target NCPR value to achieve.
+        max_kappa_iterations : int or None
+            Maximum kappa optimization iterations per candidate. None uses the default.
+        min_kappa_fcr : float
+            Minimum FCR in both the input and the variant to preserve kappa.
+        min_kappa_charge_balance : float
+            Minimum FCR - abs(NCPR) in both the input and the variant to preserve kappa.
+        preserve_kappa : bool
+            Apply kappa preservation when both charge compositions are eligible.
             
         Returns
         -------
         str
             A generated variant sequence that meets the disorder criteria.
         """
-        # make sure NCPR is not greater than FCR
+        if not isinstance(preserve_kappa, bool):
+            raise GooseInputError('preserve_kappa must be a boolean.')
+        goose_tools.check_property_optimization_iterations(max_kappa_iterations=max_kappa_iterations)
+        if max_kappa_iterations is None:
+            max_kappa_iterations = parameters.NCPR_VARIANT_KAPPA_ITERATIONS
+
+        for name, value in (('min_kappa_fcr', min_kappa_fcr),
+                            ('min_kappa_charge_balance', min_kappa_charge_balance)):
+            if not isinstance(value, Real) or isinstance(value, bool) or not 0 <= value <= 1:
+                raise GooseInputError(f'{name} must be a number between 0 and 1.')
+
         protein = Protein(input_sequence)
-        if target_NCPR > protein.FCR:
-            raise ValueError("Target NCPR cannot be greater than FCR. Please provide a valid target NCPR value.")
-        
-        for _ in range(self.num_attempts):
+        length = len(input_sequence)
+        original_counts = count_charge_signs(input_sequence)
+        fcr = sum(original_counts) / length
+        if not isinstance(target_NCPR, Real) or isinstance(target_NCPR, bool):
+            raise GooseInputError('target_NCPR must be a finite number.')
+        # FCR is also reported as the sum of two fractions, which can differ by one ULP.
+        limit = max(fcr, protein.FCR)
+        if not -limit <= target_NCPR <= limit:
+            raise GooseInputError(f'target_NCPR must be between {-fcr:g} and {fcr:g} for this sequence (±FCR).')
+
+        counts = needed_charged_residues(length, protein.FCR, target_NCPR)
+        variant_counts = counts['positive'], counts['negative']
+        attempts = range(self.num_attempts)
+        if not attempts:
+            return None
+        if variant_counts == original_counts:
+            if self.strict_disorder:
+                return self._check_disorder_and_return(input_sequence, input_sequence)
+            return input_sequence
+
+        if preserve_kappa and charge_compositions_support_kappa(
+            length, original_counts, variant_counts, min_kappa_fcr, min_kappa_charge_balance,
+        ) and not vsg.ncpr_variant_kappa_is_possible(
+            length, *variant_counts, protein.kappa, self.kappa_tolerance,
+        ):
+            raise GooseFail('The target NCPR requires charge counts that cannot preserve the original '
+                            'kappa within kappa_tolerance. Adjust target_NCPR or kappa_tolerance.')
+
+        checked_sequences = set()
+        reference_disorder = None
+        for _ in attempts:
             variant_sequence = vsg.change_ncpr_constant_class_sequence(
                 input_sequence,
                 target_NCPR=target_NCPR,
                 hydropathy_tolerance=self.hydropathy_tolerance,
-                kappa_tolerance=self.kappa_tolerance
+                kappa_tolerance=self.kappa_tolerance,
+                max_kappa_iterations=max_kappa_iterations,
+                min_kappa_fcr=min_kappa_fcr,
+                min_kappa_charge_balance=min_kappa_charge_balance,
+                preserve_kappa=preserve_kappa,
             )
-            if variant_sequence is None:
+            if variant_sequence is None or variant_sequence in checked_sequences:
                 continue
-            
-            disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequence)
+            checked_sequences.add(variant_sequence)
+            if not self.strict_disorder and reference_disorder is None:
+                reference_disorder = predict_variant_disorder_threshold(
+                    input_sequence, self.disorder_cutoff, self.metapredict_version,
+                )
+            disordered_sequence = self._check_disorder_and_return(
+                input_sequence, variant_sequence, original_disorder_scores=reference_disorder,
+            )
             if disordered_sequence is not None:
                 return disordered_sequence
-        
+
         return None
     
     def change_kappa(self,
@@ -778,13 +853,6 @@ class VariantGenerator:
         str
             A generated variant sequence that meets the kappa criteria.
         """
-        # make sure input sequence has FCR > 0.
-        protein = Protein(input_sequence)
-        if protein.FCR <= 0:
-            raise ValueError("Input sequence must have charged residues (FCR > 0) to make kappa variant.")
-        # make sure FCR != NCPR
-        if protein.FCR == protein.NCPR:
-            raise ValueError("Input sequence must have at least one negatively charged and one positively charged residue to make kappa variant.")
         # make a copy of the input sequence so we can go back to it if we need to
         original_sequence = input_sequence
         # iterate.

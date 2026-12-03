@@ -5,6 +5,34 @@ import metapredict as meta
 from goose.backend import parameters
 from goose import goose_exceptions
 
+
+def count_charge_signs(sequence):
+    """Return positive (K/R) and negative (D/E) residue counts."""
+    return sequence.count('K') + sequence.count('R'), sequence.count('D') + sequence.count('E')
+
+
+def has_kappa_defined(sequence):
+    """Return whether the kappa calculation has a sufficient length and both signs."""
+    return len(sequence) >= 6 and min(count_charge_signs(sequence)) > 0
+
+
+def charge_compositions_support_kappa(length, original_counts, variant_counts,
+                                      min_fcr, min_charge_balance):
+    """Check whether both charge compositions qualify for kappa preservation."""
+    if length < 6:
+        return False
+
+    for positive, negative in (original_counts, variant_counts):
+        minority = min(positive, negative)
+        if minority <= 0 or (positive + negative) / length < min_fcr:
+            return False
+        # FCR - abs(NCPR) is twice the fraction of the less abundant charge sign.
+        if 2 * minority / length < min_charge_balance:
+            return False
+
+    return True
+
+
 def fraction_net_charge(length, fraction, net_charge):
 
     """
@@ -287,19 +315,19 @@ def get_linear_profile(sequence: str,
     # Convert sequence to binary representation
     binary_array = binarize_sequence_by_residues(sequence, residues)
     
-    # Initialize output array
-    profile = np.zeros_like(binary_array, dtype=float)
-    
     # Calculate sliding window average for each position and residue type
     half_window = window_size // 2
     
-    for i in range(len(sequence)):
-        # Define window boundaries
-        start = max(0, i - half_window)
-        end = min(len(sequence), i + half_window + 1)
-        
-        # Calculate average over the window for each residue type
-        profile[i] = np.mean(binary_array[start:end], axis=0)
+    # Define window boundaries for every position at once
+    positions = np.arange(len(sequence))
+    starts = np.maximum(0, positions - half_window)
+    ends = np.minimum(len(sequence), positions + half_window + 1)
+    
+    # Calculate average over the window for every position at once. The cumulative sum is
+    # used to get the number of specified residues in each window, which is then divided 
+    # by the size of each window. This avoids looping over every position in the sequence.
+    cumulative_counts = np.concatenate(([0], np.cumsum(binary_array)))
+    profile = (cumulative_counts[ends] - cumulative_counts[starts]) / (ends - starts)
     
     if return_binarized_seq:
         return profile, binary_array
@@ -328,10 +356,15 @@ def decrease_res_asymmetry(sequence, residues, num_attempts=100):
     # calculate IWD of original protein. 
     starting_IWD = Protein(sequence).compute_iwd(target_residues=residues)
 
+    # get residues in order that are in or not in residues. The sequence does
+    # not change between attempts, so we only need to get these once.
+    target_residues = [a for a in sequence if a in residues]
+    other_residues = [a for a in sequence if a not in residues]
+
     for _ in range(num_attempts):
         # Convert to numpy array for easier manipulation
         # determine window size based on number of residues in sequence that are specified in residues.
-        target_window_size = int(len(sequence)/len([a for a in sequence if a in residues]))+1
+        target_window_size = int(len(sequence)/len(target_residues))+1
         window_size = max(5, target_window_size)
         # make a list of window sizes that are + and - 3 from window_size
         window_sizes = [window_size + i for i in range(-3, 4) if window_size + i > 3]
@@ -349,10 +382,6 @@ def decrease_res_asymmetry(sequence, residues, num_attempts=100):
                                             window_size=window_size,
                                             return_binarized_seq=True)
         
-        # get residues in order that are in or not in residues
-        target_residues = [a for a in sequence if a in residues]
-        other_residues = [a for a in sequence if a not in residues]
-
         # sort the linear_profile by absolute value
         sorted_indices = np.argsort(linear_profile, axis=0)[::-1]
 
@@ -364,14 +393,13 @@ def decrease_res_asymmetry(sequence, residues, num_attempts=100):
         last_indices = sorted_indices[-num_to_choose:]
         random_last_index = np.random.choice(last_indices)
         
-        # get all positions that are 1 in the sequence
-        target_positions = np.where(seqs_array == 1)[0]
-
-        # get a charged position from the window in random_first_index
+        # get a charged position from the window in random_first_index. Only the positions
+        # in the window need to be checked, which is faster than getting all positions that
+        # are 1 in the sequence and intersecting them with the positions in the window.
         first_window_start = max(0, random_first_index - half_window)
         first_window_end = min(len(sequence), random_first_index + half_window + 1)
         first_window_positions = np.arange(first_window_start, first_window_end)
-        first_window_target_positions = np.intersect1d(target_positions, first_window_positions)
+        first_window_target_positions = first_window_positions[seqs_array[first_window_start:first_window_end] == 1]
         # choose a random positon from first_window_target_positions
         if len(first_window_target_positions) > 0:
             random_first_pos = np.random.choice(first_window_target_positions)
@@ -396,16 +424,15 @@ def decrease_res_asymmetry(sequence, residues, num_attempts=100):
             seqs_array[random_first_pos] = displaced_value
 
         # Convert back to sequence using improved mapping
-        # Collect all target and non-target residues from original sequence
-        target_residues = [aa for aa in sequence if aa in residues]
-        other_residues = [aa for aa in sequence if aa not in residues]
+        # Uses the target and non-target residues from original sequence (see above)
         
         # Build the final sequence based on the modified binary array
         final_sequence = []
         target_idx = 0
         other_idx = 0
         
-        for position_value in seqs_array:
+        # converting the array to a list first is faster than iterating over the array directly
+        for position_value in seqs_array.tolist():
             if position_value == 1:
                 if target_idx < len(target_residues):
                     final_sequence.append(target_residues[target_idx])
@@ -484,12 +511,11 @@ def increase_res_asymmetry(sequence, residues, num_attempts=100):
             
             # Find available positions in right half that don't already have target residues
             right_half_start = seq_length // 2
-            available_right_positions = []
-            for i in range(right_half_start, seq_length):
-                if seqs_array[i] == 0 and i > leftmost_target_pos:
-                    available_right_positions.append(i)
+            right_half_positions = np.arange(right_half_start, seq_length)
+            available_mask = (seqs_array[right_half_start:] == 0) & (right_half_positions > leftmost_target_pos)
+            available_right_positions = right_half_positions[available_mask]
             
-            if available_right_positions:
+            if len(available_right_positions) > 0:
                 # Choose random position from available right positions
                 target_pos = np.random.choice(available_right_positions)
                 
@@ -503,12 +529,11 @@ def increase_res_asymmetry(sequence, residues, num_attempts=100):
             
             # Find available positions in left half that don't already have target residues
             left_half_end = seq_length // 2
-            available_left_positions = []
-            for i in range(left_half_end):
-                if seqs_array[i] == 0 and i < rightmost_target_pos:
-                    available_left_positions.append(i)
+            left_half_positions = np.arange(left_half_end)
+            available_mask = (seqs_array[:left_half_end] == 0) & (left_half_positions < rightmost_target_pos)
+            available_left_positions = left_half_positions[available_mask]
             
-            if available_left_positions:
+            if len(available_left_positions) > 0:
                 # Choose random position from available left positions
                 target_pos = np.random.choice(available_left_positions)
                 
@@ -521,7 +546,8 @@ def increase_res_asymmetry(sequence, residues, num_attempts=100):
         target_idx = 0
         other_idx = 0
         
-        for position_value in seqs_array:
+        # converting the array to a list first is faster than iterating over the array directly
+        for position_value in seqs_array.tolist():
             if position_value == 1:
                 if target_idx < len(target_residues):
                     final_sequence.append(target_residues[target_idx])
@@ -578,13 +604,20 @@ def find_hydro_range_constant_class(
 
 
 
+def predict_variant_disorder_threshold(original_sequence, disorder_cutoff, metapredict_version):
+    """Predict the per-position reference used for relaxed variant filtering."""
+    original_disorder = meta.predict_disorder([original_sequence], version=metapredict_version)
+    return np.minimum(original_disorder[0][1], disorder_cutoff)
+
+
 def check_variant_disorder_vectorized(
                               original_sequence,
                               sequences, 
                               strict_disorder=False,
                               disorder_cutoff=parameters.DISORDER_THRESHOLD,
                               metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
-                              return_best_sequence=False):
+                              return_best_sequence=False,
+                              *, original_disorder_scores=None):
     """
     Check disorder of sequences using vectorized operations.
     This function defaults to comparing against a starting variant sequence. 
@@ -612,6 +645,8 @@ def check_variant_disorder_vectorized(
     return_best_sequence : bool
         If True, return the sequence with the best disorder score
         default is False
+    original_disorder_scores : np.ndarray or None
+        Precomputed, cutoff-clipped reference for relaxed filtering, if available.
     
     Returns
     -------
@@ -641,12 +676,10 @@ def check_variant_disorder_vectorized(
 
     # if strict_disorder is False, we need to get the disorder of the original sequence
     else:
-        # get disorder of original sequence
-        original_disorder = meta.predict_disorder([original_sequence], version=metapredict_version)
-        original_disorder_scores = np.array(original_disorder[0][1])
-
-        # replace values in original_disorder_scores that are above disorder_cutoff with disorder_cutoff
-        original_disorder_scores[original_disorder_scores > disorder_cutoff] = disorder_cutoff
+        if original_disorder_scores is None:
+            original_disorder_scores = predict_variant_disorder_threshold(
+                original_sequence, disorder_cutoff, metapredict_version,
+            )
         
         # Create binary mask where True means that the values in the disorder_scores
         # are greater than original_disorder_scores

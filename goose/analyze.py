@@ -55,14 +55,10 @@ def phosphosites(sequence, raw_vals=False):
         Amino acid sequence
 
     raw_vals : bool
-        Flag which, if set to true, means the dictionary
-        returns values 
+        Return per-residue scores when True. By default, return predicted sites.
 
     '''
-    if raw_vals==False:
-        return predict_phosphosites(sequence)
-    else:
-        return predict_phosphosites(sequence, return_sites=True)
+    return predict_phosphosites(sequence, return_sites=not raw_vals)
 
 
 def cellular_localization(sequence):
@@ -181,17 +177,12 @@ def everything(sequence, split_predictions = False, just_predictions=False):
         all_info['mitochondrial'] = all_localization['mitochondria']
         all_TADs = transcriptional_activation(sequence)
         all_info['helical regions'] = get_helical_regions(sequence)
-        if all_TADs.keys() != 'No TAD sequences':
-            list_TADs=[]
-            start_num=1
-            for TAD in all_TADs.keys():
-                cur_seq = TAD
-                cur_loc = all_TADs[TAD]
-                list_TADs.append(f'{cur_seq} : {cur_loc}')
-                start_num+=1
-            all_info['predicted transcriptional activation'] = list_TADs
-        else:
+        if 'Predicted TADs' in all_TADs:
             all_info['predicted transcriptional activation'] = 'No predicted TADs.'
+        else:
+            all_info['predicted transcriptional activation'] = [
+                f'{motif} : {location}' for motif, location in all_TADs.items()
+            ]
 
     if just_predictions==False:
         all_info['fractions'] = Protein(sequence).fractions
@@ -235,6 +226,8 @@ def prediction_diffs(sequence_1, sequence_2):
         cur_prediction_2 = all_predictions_seq2[prediction]
         if prediction == 'predicted transcriptional activation':
             TAD_diffs = []
+            cur_prediction_1 = cur_prediction_1 if isinstance(cur_prediction_1, list) else []
+            cur_prediction_2 = cur_prediction_2 if isinstance(cur_prediction_2, list) else []
             for preds in cur_prediction_1:
                 if preds not in cur_prediction_2:
                     TAD_diffs.append(f'Sequence 1 predicted TAD - {preds} not in sequence 2')

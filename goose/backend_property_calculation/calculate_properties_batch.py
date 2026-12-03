@@ -20,6 +20,16 @@ NCPR_SCALE = np.array([0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 0.0, 0.0,
                       1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 
                       0.0, 0.0, 0.0, 0.0])
 
+# Constant for hydropathy
+HYDROPATHY_SCALE = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
+                        0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
+
+# Vectorized lookup array for converting ASCII codes to integer amino acid codes.
+# Built once here so it is not rebuilt every time sequences are converted.
+AA_LOOKUP = np.zeros(256, dtype=np.int8)  # ASCII table size
+for _aa, _idx in AA_TO_INT.items():
+    AA_LOOKUP[ord(_aa)] = _idx
+
 def sequences_to_matrices(sequences):
     """
     Convert a list of sequences to integer matrices (optimized version).
@@ -53,18 +63,14 @@ def sequences_to_matrices(sequences):
     # Pre-allocate output matrix (default to 0, which corresponds to 'A')
     seq_matrix = np.zeros((n_sequences, max_length), dtype=np.int8)
     
-    # Create a vectorized lookup array for faster conversion
-    # This avoids dictionary lookups in the inner loop
-    aa_lookup = np.zeros(256, dtype=np.int8)  # ASCII table size
-    for aa, idx in AA_TO_INT.items():
-        aa_lookup[ord(aa)] = idx
-    
     # Fill the matrix using vectorized operations where possible
+    # AA_LOOKUP is a vectorized lookup array, which avoids dictionary 
+    # lookups in the inner loop
     for i, seq in enumerate(sequences):
         if seq:  # Skip empty sequences
             # Convert sequence to numpy array of ASCII codes, then lookup
             ascii_codes = np.frombuffer(seq.encode('ascii'), dtype=np.uint8)
-            seq_matrix[i, :len(seq)] = aa_lookup[ascii_codes]
+            seq_matrix[i, :len(seq)] = AA_LOOKUP[ascii_codes]
     
     return seq_matrix
 
@@ -84,6 +90,10 @@ def matrices_to_sequences(seq_matrices):
     """
     sequences = []
     for matrix in seq_matrices:
+        # converting each row to a list first is faster than
+        # iterating over the numpy array directly
+        if isinstance(matrix, np.ndarray):
+            matrix = matrix.tolist()
         sequences.append(''.join([INT_TO_AA[aa] for aa in matrix]))
     return sequences
 
@@ -150,11 +160,8 @@ def calculate_hydropathy_batch(seq_matrix):
     numpy.ndarray
         Array of hydropathy scores for each sequence
     """
-    hydropathy_index = np.array([6.3, 7.0, 1.0, 1.0, 7.3, 4.1, 1.3, 9.0, 
-                            0.6, 8.3, 6.4, 1.0, 2.9, 1.0, 0.0, 3.7, 3.8, 8.7, 3.6, 3.2])
-    
     # Direct indexing without masking - much faster
-    hydropathy_values = hydropathy_index[seq_matrix.astype(int)]
+    hydropathy_values = HYDROPATHY_SCALE[seq_matrix.astype(int)]
     return np.mean(hydropathy_values, axis=1)
 
 

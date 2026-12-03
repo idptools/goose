@@ -52,7 +52,8 @@ def create_seq_by_dims(seq_length, objective_dim, rg_or_re='rg',
     for _ in range(num_iterations):
         # Generate initial random sequence
         initial_sequence = generate_random_sequence(seq_length,
-                                                    probabilities=starting_probabilities)
+                                                    probabilities=starting_probabilities,
+                                                    exclude_aas=exclude_aas)
         
         # Use the optimize_seq_dims function to refine the sequence
         optimized_sequence = optimize_seq_dims(
@@ -74,5 +75,3 @@ def create_seq_by_dims(seq_length, objective_dim, rg_or_re='rg',
 
     # If no sequence meets the criteria after all attempts, return None
     return None
-        
-    

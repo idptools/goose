@@ -54,6 +54,8 @@ GOOSE has 3 separate networks each trained on a different phosphorylation sites 
     analyze.phosphosites(test)
     {'S': [37], 'T': [21, 24, 29, 33, 34], 'Y': [3, 13, 18, 23]}
 
+Set ``raw_vals=True`` to return per-residue scores for S, T, and Y.
+
 **It is extremely important to note that this predictor is not a gaurentee of a phosphorylation event!**. Protein phospohrylation is incredibly complex, this predictor should be used more as a way to check on something that you want to avoid being phosphorylated (although as with any 'predictor', nothing can be gaurenteed 100%).
 
 
@@ -72,6 +74,11 @@ For a known mitochondrial protein...
     {'mitochondria': {'MAAAAASLRGVVLGPRGAGLPGARARGLLCSARPGQLPLRTPQAVALSSKSGLSRGRKVMLSAL': [1, 65]}, 'NES': 'No NES sequences predicted.', 'NLS': 'No NLS targeting sequences predicted.'}
 
 In the returned dict, the key 'mitochondria' brings up the sequence predicted to be the targeting sequence as well as the coordinates of that sequence (where 1 is the first amino acid). For the other two keys, 'NES' for nuclear export sequences and 'NLS' for nuclear localization sequences, because none were detected the value for each of those key value pairs just states that none were predicted.
+
+Localization and TAD coordinates are one-based with an exclusive end. If an
+identical motif is predicted at several positions, its dictionary entry
+records the earliest predicted occurrence. Helical region coordinates use an
+inclusive end.
 
 
 **Predicting transcriptional activation domains**

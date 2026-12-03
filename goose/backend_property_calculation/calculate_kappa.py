@@ -8,7 +8,18 @@ This module is optimized for:
 - Dual-window (5 & 6) calculations as the standard
 '''
 
+from collections import OrderedDict
+from functools import lru_cache
+from itertools import combinations
+from math import comb
+from threading import Lock
+
 import numpy as np
+
+
+_NORMALIZATION_CACHE_SIZE = 4096
+_normalization_cache = OrderedDict()
+_normalization_cache_lock = Lock()
 
 
 def charge_matrix_to_ternary(seq_matrix):
@@ -44,18 +55,22 @@ def charge_matrix_to_ternary(seq_matrix):
     return ternary_arrays
 
 
-def analytical_deltamax_vectorized(ternary_arrays, window_size, overall_asymmetry):
+def analytical_deltamax_vectorized(ternary_arrays, window_size, overall_asymmetry, *, ordered_sum=False):
     """
     Fully vectorized analytical deltamax computation - eliminates all loops.
     
     This ultra-optimized version uses advanced NumPy broadcasting to compute
     all window positions simultaneously, providing maximum performance.
     """
-    n_sequences, seq_length = ternary_arrays.shape
-    
-    # Count positive and negative charges - vectorized
     count_pos = np.sum(ternary_arrays == 1, axis=1)
     count_neg = np.sum(ternary_arrays == -1, axis=1)
+    return _deltamax_from_counts(
+        ternary_arrays.shape[1], count_pos, count_neg, window_size, overall_asymmetry, ordered_sum=ordered_sum,
+    )
+
+
+def _deltamax_from_counts(seq_length, count_pos, count_neg, window_size, overall_asymmetry, *, ordered_sum):
+    n_sequences = len(count_pos)
     
     # Pre-compute constants
     winged_length = seq_length + 2 * window_size
@@ -110,94 +125,62 @@ def analytical_deltamax_vectorized(ternary_arrays, window_size, overall_asymmetr
     overall_asymmetry_bc = overall_asymmetry[:, np.newaxis]  # (n_sequences, 1)
     squared_diffs = (window_asymmetry - overall_asymmetry_bc) ** 2
     
-    # Sum and average over all windows
+    if ordered_sum:
+        # Match the former small-batch loop's left-to-right addition and
+        # multiplication by a reciprocal. This preserves exact tolerance ties.
+        np.add.accumulate(squared_diffs, axis=1, out=squared_diffs)
+        return squared_diffs[:, -1] * (1.0 / n_windows)
     return np.sum(squared_diffs, axis=1) / n_windows
 
 
 def analytical_deltamax(ternary_arrays, window_size, overall_asymmetry):
+    """Compute deltamax in NumPy while retaining both historical rounding paths."""
+    n_sequences, seq_length = ternary_arrays.shape
+    return analytical_deltamax_vectorized(
+        ternary_arrays, window_size, overall_asymmetry,
+        ordered_sum=n_sequences <= 50 and seq_length <= 200,
+    )
+
+
+@lru_cache(maxsize=None)
+def _window_asymmetry_lookup(window_size):
     """
-    Compute the analytical deltamax for charged residue kappa calculation.
+    Get the asymmetry of a window for every possible number of charges in the window.
     
-    This is the optimized analytical solution that avoids building sequences
-    and provides perfect accuracy with significant speed and memory improvements.
+    The asymmetry of a window only depends on the number of positive and negative
+    charges in the window. This means the asymmetries only need to be computed once
+    for each window size and can then be looked up for every window of every sequence.
+    Each value is computed in the same way as it would be for a single window, so 
+    the looked up values are exactly the same as computing the asymmetry of every window.
     
     Parameters
     ----------
-    ternary_arrays : np.ndarray
-        2D array of shape (n_sequences, sequence_length) with ternary charge values
     window_size : int
         Size of the sliding window
-    overall_asymmetry : np.ndarray
-        Array of global asymmetry values for each sequence
         
     Returns
     -------
     np.ndarray
-        Array of deltamax values for each sequence
+        1D array where the value at index count_pos * (window_size + 1) + count_neg 
+        is the asymmetry of a window with count_pos positive charges and 
+        count_neg negative charges
     """
-    n_sequences, seq_length = ternary_arrays.shape
+    # All possible numbers of positive charges (rows) and negative charges (columns) in a window
+    window_count_pos, window_count_neg = np.meshgrid(
+        np.arange(window_size + 1), np.arange(window_size + 1), indexing='ij'
+    )
     
-    # Use vectorized version for larger datasets, loop version for smaller ones
-    # The crossover point depends on memory vs compute trade-offs
-    if n_sequences > 50 or seq_length > 200:
-        # Large datasets: use vectorized version (more memory but faster)
-        return analytical_deltamax_vectorized(ternary_arrays, window_size, overall_asymmetry)
+    # Calculate local fractions
+    fa_local = window_count_pos / window_size
+    fb_local = window_count_neg / window_size
     
-    # Small datasets: use loop version to save memory
-    # Count positive and negative charges - vectorized
-    count_pos = np.sum(ternary_arrays == 1, axis=1)
-    count_neg = np.sum(ternary_arrays == -1, axis=1)
+    # Compute window asymmetries
+    denominator = fa_local + fb_local
+    window_asymmetry = np.zeros((window_size + 1, window_size + 1))
+    valid_mask = denominator > 0
+    window_asymmetry[valid_mask] = ((fa_local[valid_mask] - fb_local[valid_mask])**2) / denominator[valid_mask]
     
-    # Pre-compute constants
-    winged_length = seq_length + 2 * window_size
-    n_windows = winged_length - window_size + 1
-    inv_n_windows = 1.0 / n_windows  # Pre-compute division
-    inv_window_size = 1.0 / window_size  # Pre-compute division
-    
-    # Maximally segregated arrangement: wing_zeros | pos | neutral | neg | wing_zeros
-    pos_start = window_size
-    pos_end = window_size + count_pos
-    neg_start = window_size + seq_length - count_neg
-    neg_end = window_size + seq_length
-    
-    # Pre-allocate arrays
-    delta_sum = np.zeros(n_sequences)
-    window_asymmetry = np.zeros(n_sequences)
-    
-    # Vectorized window calculation - unroll small loops for better performance
-    window_positions = np.arange(n_windows)
-    
-    for i in window_positions:
-        window_start = i
-        window_end = i + window_size
-        
-        # Calculate charges in each window for all sequences - vectorized
-        window_pos = np.maximum(0, 
-                               np.minimum(pos_end, window_end) - 
-                               np.maximum(pos_start, window_start))
-        window_neg = np.maximum(0,
-                               np.minimum(neg_end, window_end) - 
-                               np.maximum(neg_start, window_start))
-        
-        # Calculate window asymmetries - optimized
-        total_charges = window_pos + window_neg
-        valid_windows = total_charges > 0
-        
-        # Reset window asymmetry array (faster than creating new)
-        window_asymmetry.fill(0.0)
-        
-        if np.any(valid_windows):
-            fa_local = window_pos[valid_windows] * inv_window_size
-            fb_local = window_neg[valid_windows] * inv_window_size
-            fa_plus_fb = fa_local + fb_local
-            fa_minus_fb = fa_local - fb_local
-            window_asymmetry[valid_windows] = (fa_minus_fb * fa_minus_fb) / fa_plus_fb
-        
-        # Accumulate squared differences - vectorized
-        diff = window_asymmetry - overall_asymmetry
-        delta_sum += diff * diff
-    
-    return delta_sum * inv_n_windows
+    return window_asymmetry.ravel()
 
 
 def patterning_asymmetry(ternary_winged, window_size, overall_asymmetry):
@@ -221,24 +204,22 @@ def patterning_asymmetry(ternary_winged, window_size, overall_asymmetry):
     n_sequences, winged_length = ternary_winged.shape
     n_windows = winged_length - window_size + 1
     
-    # Create all windows at once using vectorized sliding window
-    windows_3d = np.lib.stride_tricks.sliding_window_view(
-        ternary_winged, window_shape=window_size, axis=1
-    )
+    # OPTIMIZATION: Count charges across all windows without creating a 3D array of windows.
+    # Each positive charge is given a value of window_size + 1 and each negative charge is 
+    # given a value of 1. The sum of the values in a window is then 
+    # count_pos * (window_size + 1) + count_neg, which is a unique index for every 
+    # combination of the number of positive and negative charges in a window.
+    charge_values = np.where(ternary_winged == 1, window_size + 1, 0).astype(np.int32)
+    charge_values += (ternary_winged == -1)
     
-    # Count charges across all windows
-    window_count_pos = np.sum(windows_3d == 1, axis=2)
-    window_count_neg = np.sum(windows_3d == -1, axis=2)
+    # Add up the values in every window by adding the values shifted by each position in the window
+    window_charge_index = charge_values[:, :n_windows].copy()
+    for window_position in range(1, window_size):
+        window_charge_index += charge_values[:, window_position:window_position + n_windows]
     
-    # Calculate local fractions
-    fa_local = window_count_pos / window_size
-    fb_local = window_count_neg / window_size
-    
-    # Compute window asymmetries
-    denominator = fa_local + fb_local
-    window_asymmetry = np.zeros((n_sequences, n_windows))
-    valid_mask = denominator > 0
-    window_asymmetry[valid_mask] = ((fa_local[valid_mask] - fb_local[valid_mask])**2) / denominator[valid_mask]
+    # OPTIMIZATION: Look up window asymmetries rather than computing them for every window.
+    # int() is used so that the window size can be any integer type (for example a numpy integer).
+    window_asymmetry = _window_asymmetry_lookup(int(window_size))[window_charge_index]
     
     # Calculate squared differences from overall asymmetry
     overall_asymmetry_broadcast = overall_asymmetry[:, np.newaxis]
@@ -262,23 +243,57 @@ def global_asymmetry(ternary_winged):
     np.ndarray
         Array of global asymmetry values for each sequence
     """
-    n_sequences, winged_length = ternary_winged.shape
-    
-    # Count positive and negative charges
     count_pos = np.sum(ternary_winged == 1, axis=1)
     count_neg = np.sum(ternary_winged == -1, axis=1)
-    
-    # Calculate fractions
+    return _global_asymmetry_from_counts(count_pos, count_neg, ternary_winged.shape[1])
+
+
+def _global_asymmetry_from_counts(count_pos, count_neg, winged_length):
     fa = count_pos / winged_length
     fb = count_neg / winged_length
     
     # Compute asymmetry
     denominator = fa + fb
-    asymmetry = np.zeros(n_sequences)
+    asymmetry = np.zeros(len(count_pos))
     valid_mask = denominator > 0
     asymmetry[valid_mask] = ((fa[valid_mask] - fb[valid_mask])**2) / denominator[valid_mask]
     
     return asymmetry
+
+
+def _composition_normalizations(length, count_pos, count_neg, *, ordered_sum):
+    """Get the global asymmetries and deltamax values for windows 5 and 6."""
+    keys = [(length, pos, neg, ordered_sum) for pos, neg in zip(count_pos.tolist(), count_neg.tolist())]
+    normalizations = {}
+    missing = []
+    with _normalization_cache_lock:
+        for key in dict.fromkeys(keys):
+            value = _normalization_cache.get(key)
+            if value is None:
+                missing.append(key)
+            else:
+                _normalization_cache.move_to_end(key)
+                normalizations[key] = value
+
+    if missing:
+        positive = np.array([key[1] for key in missing])
+        negative = np.array([key[2] for key in missing])
+        columns = []
+        # Batch cold compositions too, so a varied batch does not invoke
+        # the NumPy kernel once per sequence.
+        for window in (5, 6):
+            overall = _global_asymmetry_from_counts(positive, negative, length + 2 * window)
+            deltamax = _deltamax_from_counts(length, positive, negative, window, overall, ordered_sum=ordered_sum)
+            columns.extend((overall, deltamax))
+        computed = dict(zip(missing, zip(*columns)))
+        normalizations.update(computed)
+
+        with _normalization_cache_lock:
+            _normalization_cache.update(computed)
+            while len(_normalization_cache) > _NORMALIZATION_CACHE_SIZE:
+                _normalization_cache.popitem(last=False)
+
+    return np.array([normalizations[key] for key in keys]).T
 
 
 def kappa(seq_matrix, flatten=False, is_ternarized=False):
@@ -344,16 +359,14 @@ def kappa(seq_matrix, flatten=False, is_ternarized=False):
     # Create view for window size 5 (trim 1 from each side)
     ternary_winged_5 = ternary_winged_6[:, 1:-1]
     
-    # Calculate asymmetries for both window sizes - only for valid sequences
-    overall_asymmetry_5 = global_asymmetry(ternary_winged_5)
-    overall_asymmetry_6 = global_asymmetry(ternary_winged_6)
-    
-    # OPTIMIZATION: Calculate deltas and deltamaxes in sequence to maintain cache locality
+    # Both historical summation orders must retain their own cached values.
+    # Select the order from the full set of valid rows, not just cache misses.
+    overall_asymmetry_5, deltamax_5, overall_asymmetry_6, deltamax_6 = _composition_normalizations(
+        seq_length, pos_counts[valid_sequences], neg_counts[valid_sequences],
+        ordered_sum=n_valid <= 50 and seq_length <= 200,
+    )
     delta_5 = patterning_asymmetry(ternary_winged_5, 5, overall_asymmetry_5)
-    deltamax_5 = analytical_deltamax(valid_ternary, 5, overall_asymmetry_5)
-    
     delta_6 = patterning_asymmetry(ternary_winged_6, 6, overall_asymmetry_6)
-    deltamax_6 = analytical_deltamax(valid_ternary, 6, overall_asymmetry_6)
     
     # Calculate kappa values for both window sizes - vectorized operations
     valid_5 = deltamax_5 > 0
@@ -379,3 +392,43 @@ def kappa(seq_matrix, flatten=False, is_ternarized=False):
     return kappa_avg
 
 
+@lru_cache(maxsize=64)
+def _small_composition_kappas(length, positive, negative):
+    """Return the distinct kappa scores for a bounded charge-pattern space."""
+    if not 6 <= length <= 128 or min(positive, negative) <= 0 or positive + negative > length:
+        return None
+
+    # Anchor the first charge at position zero. The padded windows keep all
+    # local contributions when charges are translated, so this only reorders
+    # the terms in the score. The fraction of arrangements charged at zero is
+    # (positive + negative) / length.
+    charged = int(positive) + int(negative)
+    num_patterns = comb(length, positive) * comb(length - positive, negative) * charged // length
+    if num_patterns > 4096:
+        return None
+
+    patterns = np.zeros((num_patterns, length), dtype=np.int8)
+    positions = range(1, length)
+    row = 0
+    for first_charge in (1, -1):
+        remaining_positive = positive - (first_charge == 1)
+        remaining_negative = negative - (first_charge == -1)
+        for positives in combinations(positions, remaining_positive):
+            remaining = sorted(set(positions).difference(positives))
+            for negatives in combinations(remaining, remaining_negative):
+                patterns[row, 0] = first_charge
+                patterns[row, list(positives)] = 1
+                patterns[row, list(negatives)] = -1
+                row += 1
+
+    return np.unique(kappa(patterns, is_ternarized=True))
+
+
+def kappa_target_is_unreachable(length, positive, negative, target, tolerance):
+    """Reject a target only when exhaustive charge-pattern scoring rules it out."""
+    scores = _small_composition_kappas(length, positive, negative)
+    if scores is None:
+        return False
+    # Translation and the larger scoring batch can change floating-point
+    # summation order. Defer ties to the optimizer's original tolerance check.
+    return not bool(np.any(np.abs(scores - target) <= tolerance + 1e-12))

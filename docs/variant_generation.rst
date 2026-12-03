@@ -313,10 +313,46 @@ The ``'change_fcr_minimize_class_changes'`` variant type adjusts FCR while minim
 Change NCPR constant class
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-The ``'change_ncpr_constant_class'`` variant type adjusts NCPR while keeping amino acid classes constant.
+The ``'change_ncpr_constant_class'`` variant type adjusts NCPR by converting
+between positively and negatively charged residues where possible. The target
+must be between ``-FCR`` and ``FCR`` of the input sequence. Rounding to whole
+residues can change FCR by up to one residue. The method tries to preserve
+hydropathy through within-class substitutions and can move charges to preserve
+kappa. Candidates must pass the configured disorder check.
 
-**Parameters:**
-- ``target_NCPR`` (float): Target NCPR value
+**When GOOSE preserves kappa**
+
+``preserve_kappa`` defaults to ``True``. For sequences at least six residues
+long, GOOSE tries to match a positive input kappa. The following requirements
+apply to both the input and the candidate.
+
+- Both positive (K, R) and negative (D, E) residues are present.
+- FCR is at least ``min_kappa_fcr``, which defaults to ``0.10``.
+- ``FCR - abs(NCPR)`` is at least ``min_kappa_charge_balance``, which defaults
+  to ``0.05``.
+
+GOOSE applies the thresholds to actual residue counts after rounding the
+requested NCPR. The expression ``FCR - abs(NCPR)`` equals twice the fraction
+of residues with the less abundant charge sign. For example, a 100-residue
+candidate with 19 positive and one negative residue has FCR ``0.20`` and
+``FCR - abs(NCPR)`` of ``0.02``, so GOOSE skips kappa preservation.
+
+When either sequence misses a requirement, GOOSE skips the kappa feasibility
+check and optimization. It still performs the charge edits, tries to preserve
+hydropathy, and checks disorder. The defaults are generation heuristics. Both
+thresholds accept numbers from ``0`` to ``1``, inclusive. Set both to ``0`` to
+apply kappa matching to all otherwise eligible mixed-sign sequences. Uncharged
+and single-sign sequences always skip kappa preservation.
+
+When kappa preservation applies, the candidate must match the input within
+``kappa_tolerance`` (default ``0.03``). ``max_kappa_iterations`` sets the
+maximum rounds of kappa optimization per attempt. The default is ``100``.
+It accepts a positive integer or ``None`` for the default. ``num_attempts``
+controls how many candidates GOOSE tries.
+
+If the target rounds to the input's existing positive and negative charge
+counts, relaxed disorder mode returns the input. Strict disorder mode still
+checks the input against ``disorder_cutoff``.
 
 **Example:**
 
@@ -328,10 +364,32 @@ The ``'change_ncpr_constant_class'`` variant type adjusts NCPR while keeping ami
     print(variant_seq)
     # Output: 'GNGGNRAENRTEEKGEQTHKSNHNDGARHTDDRRSHDKNAASRE'
 
+Set ``preserve_kappa=False`` to skip the kappa feasibility check and
+optimization. Charge editing, hydropathy matching, and the disorder filter
+still apply.
+
+.. code-block:: python
+
+    variant_seq = create.variant(test, 'change_ncpr_constant_class',
+                                target_NCPR=0.0, preserve_kappa=False)
+
+To restrict kappa preservation to more densely charged and balanced
+sequences, set both thresholds explicitly.
+
+.. code-block:: python
+
+    variant_seq = create.variant(test, 'change_ncpr_constant_class',
+                                target_NCPR=0.0, min_kappa_fcr=0.15,
+                                min_kappa_charge_balance=0.08)
+
 Change kappa
 ~~~~~~~~~~~~
 
 The ``'change_kappa'`` variant type alters charge asymmetry by changing the kappa value.
+An explicit ``target_kappa`` requires at least six residues and both positive
+and negative charges in the resulting sequence. This also applies when setting
+``target_kappa`` on a multi-property variant. GOOSE raises ``GooseInputError``
+if the charge composition makes kappa undefined.
 
 **Parameters:**
 - ``target_kappa`` (float): Target kappa value (0.0 to 1.0)

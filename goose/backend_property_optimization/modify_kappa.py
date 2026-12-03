@@ -1,10 +1,9 @@
 import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
 
 
 def calculate_linear_ncpr(ternarized_seqs, window_size):
     '''
-    Pure numpy implementation using stride_tricks for maximum efficiency.
+    Pure numpy implementation that sums shifted copies of the sequences for maximum efficiency.
     
     Parameters
     ----------
@@ -21,16 +20,35 @@ def calculate_linear_ncpr(ternarized_seqs, window_size):
     '''
     # Convert to numpy array
     seqs_array = np.array(ternarized_seqs, dtype=float)
+    n_sequences, seq_length = seqs_array.shape
     
-    # Pad sequences to handle edge effects
+    # Pad sequences to handle edge effects. Each end of the sequence is padded 
+    # with the value at that end of the sequence (same as np.pad with mode='edge',
+    # but without the overhead of np.pad).
     half_window = window_size // 2
-    padded_seqs = np.pad(seqs_array, ((0, 0), (half_window, half_window)), mode='edge')
+    padded_seqs = np.empty((n_sequences, seq_length + 2 * half_window), dtype=float)
+    padded_seqs[:, half_window:half_window + seq_length] = seqs_array
+    padded_seqs[:, :half_window] = seqs_array[:, :1]
+    padded_seqs[:, half_window + seq_length:] = seqs_array[:, -1:]
     
-    # Create sliding windows for all sequences at once
-    windows = sliding_window_view(padded_seqs, window_shape=window_size, axis=1)
+    # Sum the values in each sliding window for all sequences at once. This is done by
+    # adding the padded sequences shifted by each position in the window, which adds the
+    # values in each window in order from the first to the last position in the window.
+    # Ternarized sequences only contain -1, 0, and 1, so the window sums are exact.
+    n_windows = padded_seqs.shape[1] - window_size + 1
+    window_sums = padded_seqs[:, :n_windows].copy()
+    for window_position in range(1, window_size):
+        window_sums += padded_seqs[:, window_position:window_position + n_windows]
     
     # Calculate mean across the window dimension
-    linear_ncpr = np.mean(windows, axis=-1)
+    linear_ncpr = window_sums / window_size
+    
+    # Keep the memory layout the same as the input sequences. If the sequences are in
+    # Fortran order (for example after selecting columns from an array), the linear NCPR
+    # is also returned in Fortran order. The values are the same either way, but the order
+    # that numpy adds values up in later calculations depends on the memory layout.
+    if seqs_array.flags.fnc:
+        linear_ncpr = np.asfortranarray(linear_ncpr)
     
     return linear_ncpr
 
@@ -63,12 +81,9 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
         # Create a mask for positions that can be modified
         modifiable_mask = np.ones(seq_length, dtype=bool)
         modifiable_mask[fixed_indices] = False
-        modifiable_indices = np.where(modifiable_mask)[0]
-    else:
-        modifiable_indices = np.arange(seq_length)
     
     # Calculate the linear NCPR for each sequence
-    linear_ncpr = calculate_linear_ncpr(ternarized_sequences, window_size=window_size)
+    linear_ncpr = calculate_linear_ncpr(seqs_array, window_size=window_size)
     
     # Create a copy of the sequences to modify
     modified_sequences = seqs_array.copy()
@@ -91,16 +106,17 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
         random_first_index = random_first_indices[seq_idx]
         random_last_index = random_last_indices[seq_idx]
 
-        # Get charged positions, filtered by modifiable indices
-        charged_positions = np.where(np.abs(seq) == 1)[0]
-        if fixed_indices is not None:
-            charged_positions = charged_positions[np.isin(charged_positions, modifiable_indices)]
-        
-        # Find a charged position in the first window
+        # Find the charged positions in the first window, filtered by modifiable indices.
+        # Only the positions in the window need to be checked for charged residues. This
+        # is faster than getting all charged positions in the sequence and intersecting
+        # them with the positions in the window.
         first_window_start = max(0, random_first_index - half_window)
         first_window_end = min(seq_length, random_first_index + half_window + 1)
         first_window_positions = np.arange(first_window_start, first_window_end)
-        first_window_charged_positions = np.intersect1d(charged_positions, first_window_positions)
+        first_window_charged_mask = np.abs(seq[first_window_start:first_window_end]) == 1
+        if fixed_indices is not None:
+            first_window_charged_mask = first_window_charged_mask & modifiable_mask[first_window_start:first_window_end]
+        first_window_charged_positions = first_window_positions[first_window_charged_mask]
         
         if len(first_window_charged_positions) == 0:
             continue
@@ -112,7 +128,7 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
         last_window_end = min(seq_length, random_last_index + half_window + 1)
         last_window_positions = np.arange(last_window_start, last_window_end)
         if fixed_indices is not None:
-            last_window_positions = last_window_positions[np.isin(last_window_positions, modifiable_indices)]
+            last_window_positions = last_window_positions[modifiable_mask[last_window_start:last_window_end]]
         
         if len(last_window_positions) == 0:
             continue
@@ -175,9 +191,6 @@ def increase_kappa(ternarized_sequences, window_size=5, fixed_indices=None):
         # Create a mask for positions that can be modified
         modifiable_mask = np.ones(seq_length, dtype=bool)
         modifiable_mask[fixed_indices] = False
-        modifiable_indices = np.where(modifiable_mask)[0]
-    else:
-        modifiable_indices = np.arange(seq_length)
     
     # Create modified sequences as a copy
     modified_sequences = seqs_array.copy()
@@ -207,8 +220,8 @@ def increase_kappa(ternarized_sequences, window_size=5, fixed_indices=None):
     
     if fixed_indices is not None:
         # Filter target positions to only include modifiable ones
-        valid_positive_positions = valid_positive_positions[np.isin(valid_positive_positions, modifiable_indices)]
-        valid_negative_positions = valid_negative_positions[np.isin(valid_negative_positions, modifiable_indices)]
+        valid_positive_positions = valid_positive_positions[modifiable_mask[valid_positive_positions]]
+        valid_negative_positions = valid_negative_positions[modifiable_mask[valid_negative_positions]]
     
     positive_region_mask[:, valid_positive_positions] = True
     negative_region_mask[:, valid_negative_positions] = True
@@ -327,9 +340,6 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
         # Create a mask for positions that can be modified
         modifiable_mask = np.ones(seq_length, dtype=bool)
         modifiable_mask[fixed_indices] = False
-        modifiable_indices = np.where(modifiable_mask)[0]
-    else:
-        modifiable_indices = np.arange(seq_length)
 
     # Create modified sequences as a copy
     modified_sequences = seqs_array.copy()
@@ -352,7 +362,6 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
         return [modified_sequences[i] for i in range(len(modified_sequences))]
 
     # Process only the valid sequences
-    valid_seqs = seqs_array[valid_indices]
     valid_pos_masks = positive_masks[valid_indices]
     valid_neg_masks = negative_masks[valid_indices]
 
@@ -375,6 +384,15 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
     # --- Fully Vectorized Swaps ---
     half_len = seq_length // 2
     
+    # Target ranges for the right half and the left half of the sequence. These are
+    # the same for every sequence, so they only need to be made (and filtered) once.
+    right_target_range = np.arange(half_len, seq_length)
+    left_target_range = np.arange(half_len)
+    # Filter target ranges to only include modifiable positions
+    if fixed_indices is not None:
+        right_target_range = right_target_range[modifiable_mask[right_target_range]]
+        left_target_range = left_target_range[modifiable_mask[left_target_range]]
+    
     # Create a temporary array to hold the results of the first (positive) swap
     temp_sequences = modified_sequences.copy()
 
@@ -382,20 +400,14 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
     for i, seq_idx in enumerate(valid_indices):
         source_pos = pos_source[i]
         if pos_target_is_right[i]:
-            target_range = np.arange(half_len, seq_length)
-            # Filter target range to only include modifiable positions
-            if fixed_indices is not None:
-                target_range = target_range[np.isin(target_range, modifiable_indices)]
+            target_range = right_target_range
             available = target_range[(seqs_array[seq_idx, target_range] != 1) & (target_range > source_pos)]
             if len(available) > 0:
                 target_pos = np.random.choice(available)
                 temp_sequences[seq_idx, target_pos], temp_sequences[seq_idx, source_pos] = \
                     temp_sequences[seq_idx, source_pos], temp_sequences[seq_idx, target_pos]
         else:
-            target_range = np.arange(half_len)
-            # Filter target range to only include modifiable positions
-            if fixed_indices is not None:
-                target_range = target_range[np.isin(target_range, modifiable_indices)]
+            target_range = left_target_range
             available = target_range[(seqs_array[seq_idx, target_range] != 1) & (target_range < source_pos)]
             if len(available) > 0:
                 target_pos = np.random.choice(available)
@@ -406,20 +418,14 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
     for i, seq_idx in enumerate(valid_indices):
         source_pos = neg_source[i]
         if not pos_target_is_right[i]: # Negative target is right
-            target_range = np.arange(half_len, seq_length)
-            # Filter target range to only include modifiable positions
-            if fixed_indices is not None:
-                target_range = target_range[np.isin(target_range, modifiable_indices)]
+            target_range = right_target_range
             available = target_range[(temp_sequences[seq_idx, target_range] != -1) & (target_range > source_pos)]
             if len(available) > 0:
                 target_pos = np.random.choice(available)
                 temp_sequences[seq_idx, target_pos], temp_sequences[seq_idx, source_pos] = \
                     temp_sequences[seq_idx, source_pos], temp_sequences[seq_idx, target_pos]
         else: # Negative target is left
-            target_range = np.arange(half_len)
-            # Filter target range to only include modifiable positions
-            if fixed_indices is not None:
-                target_range = target_range[np.isin(target_range, modifiable_indices)]
+            target_range = left_target_range
             available = target_range[(temp_sequences[seq_idx, target_range] != -1) & (target_range < source_pos)]
             if len(available) > 0:
                 target_pos = np.random.choice(available)

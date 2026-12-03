@@ -36,10 +36,13 @@ MAXIMUM_RG_RE_ERROR=0.5
 DISORDER_THRESHOLD = 0.5
 MAXIMUM_DISORDER = 1.0
 MINIMUM_DISORDER = 0
+NCPR_VARIANT_MIN_KAPPA_FCR = 0.10
+NCPR_VARIANT_MIN_KAPPA_CHARGE_BALANCE = 0.05
 
 # attempts
 DEFAULT_ATTEMPTS = 200
 RG_RE_ATTEMPT_NUMBER=200
+NCPR_VARIANT_KAPPA_ITERATIONS = 100
 
 # maximums for fractions of amino acids
 '''
@@ -128,7 +131,7 @@ def calculate_max_charge_emperical(cur_hydropathy):
     # can't have FCR > 1. so 1 is also in the list
     return min([MAXIMUM_CHARGE_WITH_HYDRO_1, MAXIMUM_CHARGE_WITH_HYDRO_2, 1])
 
-def calculate_max_charge_theoretical(length, cur_hydropathy, net_charge=-1):
+def calculate_max_charge_theoretical(length, cur_hydropathy, net_charge=None):
     '''
     Calculates the maximum theoretical fraction of charged residues (FCR) 
     for a sequence of given length and target mean hydropathy on a shifted 
@@ -153,8 +156,8 @@ def calculate_max_charge_theoretical(length, cur_hydropathy, net_charge=-1):
         # Unrestricted: Maximize FCR by assuming all charged residues are D/E (h=1)
         fcr_max = (9.0 - cur_hydropathy) / 8.0
         
-        if cur_hydropathy < 1.0:
-            raise ValueError("Target hydropathy is below the unrestricted theoretical minimum of 1.0 (100% D/E).")
+        if cur_hydropathy < 0.0:
+            raise ValueError("Target hydropathy is below the theoretical minimum of 0.0 (100% arginine).")
         if cur_hydropathy > 9.0:
             raise ValueError("Target hydropathy exceeds the maximum of 9.0 (100% Isoleucine).")
             
@@ -190,7 +193,7 @@ def calculate_max_charge_theoretical(length, cur_hydropathy, net_charge=-1):
         # Cap at 1.0 (meaning we must start utilizing Arginine to lower hydropathy further)
         return min(1.0, max(abs(ncpr), fcr_max))
 
-def calculate_max_charge(length, cur_hydropathy, net_charge=-1, empirical=True):
+def calculate_max_charge(length, cur_hydropathy, net_charge=None, empirical=True):
     '''
     Function to determine the maximum FCR value depending
     on the objective hydropathy of a sequence. Uses either
@@ -204,8 +207,8 @@ def calculate_max_charge(length, cur_hydropathy, net_charge=-1, empirical=True):
     hydropathy : Float
         The objective hydropathy for the final sequence
     net_charge : Float, optional
-        The objective net_charge for the final sequence. If not specified,
-        it will be set to -1.
+        The total net charge (positive count minus negative count). If omitted,
+        the theoretical estimate considers all possible net charges.
     empirical : Bool, optional
         If True, uses empirical method; if False, uses theoretical method.
 
@@ -214,8 +217,6 @@ def calculate_max_charge(length, cur_hydropathy, net_charge=-1, empirical=True):
         The maximum possible FCR that a sequence can have
         for a specific hydropathy value.
     '''
-    if net_charge==None:
-       net_charge = -1
     if empirical:
         return calculate_max_charge_emperical(cur_hydropathy)
     else:

@@ -96,6 +96,11 @@ def validate_options(num_copies, require_unique_copies, on_generation_failure,
             raise GooseInputError(f'{name} must be a boolean.')
     if on_generation_failure not in ('skip', 'raise'):
         raise GooseInputError("on_generation_failure must be 'skip' or 'raise'.")
+    validate_generation_kwargs(kwargs, allowed_kwargs)
+
+
+def validate_generation_kwargs(kwargs, allowed_kwargs):
+    """Check controls shared by library planners and their sequence generators."""
     goose_tools.check_valid_kwargs(kwargs, allowed_kwargs)
     for name in ('attempts', 'num_attempts', 'batch_size', 'max_consecutive_ordered'):
         value = kwargs.get(name)
@@ -106,22 +111,25 @@ def validate_options(num_copies, require_unique_copies, on_generation_failure,
     for name in ('disorder_cutoff', 'cutoff', 'max_total_ordered'):
         if kwargs.get(name) is not None:
             number(kwargs[name], name, 0, 1)
-    if 'allowed_error' in kwargs:
-        number(kwargs['allowed_error'], 'allowed_error', 0)
-    for name in ('strict_disorder', 'reduce_pos_charged'):
+    for name in ('allowed_error', 'hydropathy_tolerance', 'kappa_tolerance'):
+        if name in kwargs:
+            number(kwargs[name], name, 0)
+    for name in ('strict_disorder', 'reduce_pos_charged', 'use_weighted_probabilities'):
         if name in kwargs and not isinstance(kwargs[name], bool):
             raise GooseInputError(f'{name} must be a boolean.')
     if 'metapredict_version' in kwargs:
         version = kwargs['metapredict_version']
         if isinstance(version, bool) or version not in parameters.METAPREDICT_VERSIONS:
             raise GooseInputError(f'metapredict_version must be one of {parameters.METAPREDICT_VERSIONS}.')
-    if kwargs.get('remaining_probabilities') is not None:
-        if isinstance(kwargs['remaining_probabilities'], dict):
-            for aa, probability in kwargs['remaining_probabilities'].items():
-                number(probability, f'remaining_probabilities[{aa!r}]', 0, 1)
-        goose_tools.handle_custom_probabilities(kwargs['remaining_probabilities'])
-    if kwargs.get('exclude_aas') is not None:
-        goose_tools.check_basic_parameters(exclude=kwargs['exclude_aas'])
+    for name in ('remaining_probabilities', 'custom_probabilities'):
+        if kwargs.get(name) is not None:
+            if isinstance(kwargs[name], dict):
+                for aa, probability in kwargs[name].items():
+                    number(probability, f'{name}[{aa!r}]', 0, 1)
+            goose_tools.handle_custom_probabilities(kwargs[name])
+    for name in ('exclude', 'exclude_aas'):
+        if kwargs.get(name) is not None:
+            goose_tools.check_basic_parameters(exclude=kwargs[name])
 
 
 def fraction_limits(defaults, overrides, name):

@@ -4,18 +4,33 @@ This code specifies the changes that are made to each variant sequence.
 If any function fails to generate a valid sequence, it will return None.
 This let's us check for 'None' in the variant_generation.py file before checking for disorder. 
 '''
-import numpy as np
+from numbers import Real
 import random
+
+import numpy as np
 
 from sparrow.protein import Protein
 
 from goose.backend import parameters
+from goose.goose_exceptions import GooseInputError
 from goose.backend.parameters import get_min_re, get_max_re, get_min_rg, get_max_rg
+from goose.backend_property_calculation.calculate_kappa import kappa_target_is_unreachable
 from goose.backend_sequence_generation.sequence_generation import by_properties
 from goose.backend_property_optimization.optimize_kappa import optimize_kappa
 from goose.backend_sequence_generation.sequence_by_class import create_sequence_by_class
 from goose.backend_property_optimization.optimize_hydropathy import optimize_hydropathy, optimize_hydropathy_within_class, optimize_hydropathy_minimal_changes, optimize_hydropathy_within_class_avoid_original_residues
-from goose.backend_variant_generation.helper_functions import needed_charged_residues, change_all_residues_within_class, calculate_amino_acid_class_fractions, decrease_res_asymmetry, increase_res_asymmetry, find_hydro_range_constant_class, check_hydropathy
+from goose.backend_variant_generation.helper_functions import (
+    calculate_amino_acid_class_fractions,
+    change_all_residues_within_class,
+    charge_compositions_support_kappa,
+    check_hydropathy,
+    count_charge_signs,
+    decrease_res_asymmetry,
+    find_hydro_range_constant_class,
+    has_kappa_defined,
+    increase_res_asymmetry,
+    needed_charged_residues,
+)
 from goose.backend_property_optimization.optimize_dimensions import optimize_seq_dims, predict_re, predict_rg, batch_predict_re, batch_predict_rg
 
 
@@ -740,11 +755,18 @@ def change_hydropathy_constant_class_sequence(sequence: str,
 
 
 
-def change_fcr_minimize_class_changes_sequence(sequence: str,
-                               target_FCR: float,
-                               target_NCPR: float = None,
-                               hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
-                               kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR) -> str:
+def change_fcr_minimize_class_changes_sequence(
+    sequence: str,
+    target_FCR: float,
+    target_NCPR: float = None,
+    hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
+    kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR,
+    *,
+    max_kappa_iterations: int = 5000,
+    min_kappa_fcr: float = 0.0,
+    min_kappa_charge_balance: float = 0.0,
+    preserve_kappa: bool = True,
+) -> str:
     '''
     Generate a variant with altered FCR while keeping the same order
     and number of residues by class as much as is possible.
@@ -761,6 +783,14 @@ def change_fcr_minimize_class_changes_sequence(sequence: str,
         Acceptable difference for hydropathy optimization.
     kappa_tolerance : float, default=0.03
         Acceptable difference for kappa optimization.
+    max_kappa_iterations : int, default=5000
+        Maximum kappa optimization iterations for this candidate.
+    min_kappa_fcr : float
+        Minimum FCR in both charge compositions for kappa preservation.
+    min_kappa_charge_balance : float
+        Minimum FCR - abs(NCPR) in both charge compositions for kappa preservation.
+    preserve_kappa : bool
+        Match the original kappa when the charge compositions are eligible.
     
     Returns:
     --------
@@ -770,17 +800,8 @@ def change_fcr_minimize_class_changes_sequence(sequence: str,
     # set order to change residues in sequence that minimizes changes in major chemistries
     order_to_change = ['Q', 'N', 'S', 'T', 'G', 'A', 'M', 'L', 'V', 'I', 'P', 'C', 'H', 'Y', 'W', 'F']
 
-    # get original NCPR
-    if target_NCPR is None:
-        starting_NCPR = Protein(sequence).NCPR
-    else:
-        starting_NCPR = target_NCPR
-    starting_hydropathy = Protein(sequence).hydrophobicity
-    starting_kappa = Protein(sequence).kappa
-
-    # if target FCR is correct and target ncpr is correct just return the sequence
-    if round(target_FCR,8) == Protein(sequence).FCR and round(starting_NCPR,8) == Protein(sequence).NCPR:
-        return sequence
+    original = Protein(sequence)
+    starting_NCPR = original.NCPR if target_NCPR is None else target_NCPR
 
     # prioritize FCR.
     if round(target_FCR,8) == 0:
@@ -798,35 +819,31 @@ def change_fcr_minimize_class_changes_sequence(sequence: str,
     )
 
     # get current number of charged residues
-    current_positive = sum(1 for aa in sequence if aa in ['K', 'R'])
-    current_negative = sum(1 for aa in sequence if aa in ['D', 'E'])
+    original_counts = count_charge_signs(sequence)
+    current_positive, current_negative = original_counts
 
     # calculate how many residues we need to add or remove
     num_positive_to_add = charged_residues['positive'] - current_positive
     num_negative_to_add = charged_residues['negative'] - current_negative
 
-    # if we need to add positive and remove negative or remove negative and add positive, we will first swap charged residues to try to avoid changing anything else. 
-    if num_positive_to_add > 0 and num_negative_to_add < 0:
-        # we need to add positive residues and remove negative residues
-        # first, swap positive and negative residues
-        for _ in range(abs(num_negative_to_add)):
-            indices = [i for i, x in enumerate(sequence) if x in ['D', 'E']]
-            if indices:
-                index_to_change = np.random.choice(indices)
-                sequence = sequence[:index_to_change] + np.random.choice(['K', 'R']) + sequence[index_to_change + 1:]
-                num_positive_to_add -= 1
-                num_negative_to_add += 1
+    if num_positive_to_add == num_negative_to_add == 0:
+        return sequence
 
-    elif num_negative_to_add > 0 and num_positive_to_add < 0:
-        # we need to add negative residues and remove positive residues
-        # first, swap positive and negative residues
-        for _ in range(abs(num_positive_to_add)):
-            indices = [i for i, x in enumerate(sequence) if x in ['K', 'R']]
-            if indices:
-                index_to_change = np.random.choice(indices)
-                sequence = sequence[:index_to_change] + np.random.choice(['D', 'E']) + sequence[index_to_change + 1:]
-                num_negative_to_add -= 1
-                num_positive_to_add += 1
+    # Pair only the charges that can be exchanged directly. Handle any remaining
+    # gain or loss in total charge with neutral residues below.
+    if num_positive_to_add * num_negative_to_add < 0:
+        num_swaps = min(abs(num_positive_to_add), abs(num_negative_to_add))
+        source, replacement = ('DE', 'KR') if num_positive_to_add > 0 else ('KR', 'DE')
+        positions = [i for i, aa in enumerate(sequence) if aa in source]
+        num_swaps = min(num_swaps, len(positions))
+        indices = np.random.choice(positions, size=num_swaps, replace=False)
+        new_sequence = list(sequence)
+        for index, aa in zip(indices, np.random.choice(list(replacement), size=num_swaps)):
+            new_sequence[index] = aa
+        sequence = ''.join(new_sequence)
+        change_in_positive = num_swaps if num_positive_to_add > 0 else -num_swaps
+        num_positive_to_add -= change_in_positive
+        num_negative_to_add += change_in_positive
 
     # now we can add or remove residues as needed
     # if we need to add or remove residues, we will do so in the order specified
@@ -865,47 +882,47 @@ def change_fcr_minimize_class_changes_sequence(sequence: str,
                     sequence = sequence[:index_to_change] + np.random.choice(['Q', 'N', 'S', 'T']) + sequence[index_to_change + 1:]
                     break
 
-    # now optimize the hydropathy within class
-    sequence = optimize_hydropathy_within_class(
-        [sequence],
-        target_hydropathy=starting_hydropathy,
-        hydropathy_tolerance=hydropathy_tolerance,
-        only_return_within_tolerance=False,
-        max_iterations=5000
-    )
-    if sequence is None or len(sequence) == 0:
-        return None
-    if isinstance(sequence, list) and len(sequence) > 0:
-        sequence = sequence[0]  # Get the first sequence from the list
-    
-    # make sure we can have a non negative kappa value. 
-    if Protein(sequence).FCR != 0:
-        if round(abs(Protein(sequence).NCPR),8) != round(Protein(sequence).FCR,8):
-            if starting_kappa > 0:
-                # finally, optimize kappa to get it to the original kappa
-                sequence = optimize_kappa(
-                    [sequence],
-                    target_kappa=starting_kappa,
-                    num_iterations=5000,
-                    convert_input_seq_to_matrix=True,
-                    inputting_matrix=False,
-                    kappa_tolerance=kappa_tolerance,
-                    return_when_num_hit=1,
-                    avoid_shuffle=True,
-                    num_copies=10
-                )
-                if sequence is None or len(sequence) == 0:
-                    return None
-                if isinstance(sequence, list) and len(sequence) > 0:
-                    sequence = sequence[0]
+    starting_hydropathy = original.hydrophobicity
+    if abs(Protein(sequence).hydrophobicity - starting_hydropathy) > hydropathy_tolerance:
+        adjusted = optimize_hydropathy_within_class(
+            [sequence], target_hydropathy=starting_hydropathy,
+            hydropathy_tolerance=hydropathy_tolerance,
+            only_return_within_tolerance=False, max_iterations=5000,
+        )
+        if not adjusted:
+            return None
+        sequence = adjusted[0]
+
+    if preserve_kappa and charge_compositions_support_kappa(
+        len(sequence), original_counts, count_charge_signs(sequence),
+        min_kappa_fcr, min_kappa_charge_balance,
+    ):
+        starting_kappa = original.kappa
+        if starting_kappa > 0:
+            adjusted = optimize_kappa(
+                [sequence], target_kappa=starting_kappa, num_iterations=max_kappa_iterations,
+                convert_input_seq_to_matrix=True, inputting_matrix=False,
+                kappa_tolerance=kappa_tolerance, return_when_num_hit=1,
+                avoid_shuffle=True, num_copies=10,
+            )
+            if not adjusted:
+                return None
+            sequence = adjusted[0]
 
     return sequence
 
 
-def change_ncpr_constant_class_sequence(sequence: str,
-                                target_NCPR: float,
-                               hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
-                               kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR) -> str:
+def change_ncpr_constant_class_sequence(
+    sequence: str,
+    target_NCPR: float,
+    hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
+    kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR,
+    *,
+    max_kappa_iterations: int = parameters.NCPR_VARIANT_KAPPA_ITERATIONS,
+    min_kappa_fcr: float = parameters.NCPR_VARIANT_MIN_KAPPA_FCR,
+    min_kappa_charge_balance: float = parameters.NCPR_VARIANT_MIN_KAPPA_CHARGE_BALANCE,
+    preserve_kappa: bool = True,
+) -> str:
     '''
     Generate a variant with altered NCPR while keeping the same order
     and number of residues by class as much as is possible.
@@ -920,19 +937,38 @@ def change_ncpr_constant_class_sequence(sequence: str,
         Acceptable difference for hydropathy optimization.
     kappa_tolerance : float, default=0.03
         Acceptable difference for kappa optimization.
+    max_kappa_iterations : int
+        Maximum kappa optimization iterations for this candidate.
+    min_kappa_fcr : float
+        Minimum FCR in both charge compositions for kappa preservation.
+    min_kappa_charge_balance : float
+        Minimum FCR - abs(NCPR) in both charge compositions for kappa preservation.
+    preserve_kappa : bool
+        Match the original kappa when the charge compositions are eligible.
     
     Returns:
     --------
     str
         Protein sequence with altered NCPR while maintaining class structure. 
     '''
-    starting_FCR = Protein(sequence).FCR
-    seq=change_fcr_minimize_class_changes_sequence(sequence,
-                               target_FCR=starting_FCR,
-                               target_NCPR=target_NCPR,
-                               hydropathy_tolerance=hydropathy_tolerance,
-                               kappa_tolerance=kappa_tolerance)
-    return seq
+    return change_fcr_minimize_class_changes_sequence(
+        sequence, target_FCR=Protein(sequence).FCR, target_NCPR=target_NCPR,
+        hydropathy_tolerance=hydropathy_tolerance, kappa_tolerance=kappa_tolerance,
+        max_kappa_iterations=max_kappa_iterations,
+        min_kappa_fcr=min_kappa_fcr, min_kappa_charge_balance=min_kappa_charge_balance,
+        preserve_kappa=preserve_kappa,
+    )
+
+
+def ncpr_variant_kappa_is_possible(length, positive, negative, target_kappa, tolerance):
+    """Check reachability when the input has a positive kappa to preserve."""
+    return target_kappa <= 0 or not kappa_target_is_unreachable(length, positive, negative, target_kappa, tolerance)
+
+
+def validate_kappa_target(target_kappa):
+    if not isinstance(target_kappa, Real) or isinstance(target_kappa, bool) or not 0 <= target_kappa <= 1:
+        raise GooseInputError('target_kappa must be a number between 0 and 1.')
+
 
 def change_kappa_sequence(sequence,
                            target_kappa,
@@ -949,12 +985,9 @@ def change_kappa_sequence(sequence,
     kappa_tolerance : float, default=0.03
         Acceptable difference for kappa optimization.
     '''
-    # get FCR and NCPR.
-    protein = Protein(sequence)
-    starting_FCR = protein.FCR
-    starting_NCPR = protein.NCPR
-    if round(abs(starting_NCPR),8)==round(starting_FCR,8):
-        return sequence
+    validate_kappa_target(target_kappa)
+    if not has_kappa_defined(sequence):
+        raise GooseInputError('An explicit kappa target requires at least six residues and both charge signs.')
     # use kappa optimzer
     sequence = optimize_kappa(
         [sequence],
@@ -1020,10 +1053,12 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
     # Step 1: Calculate initial properties
     protein = Protein(input_sequence)
     initial_hydropathy = protein.hydrophobicity
-    initial_kappa = protein.kappa
     initial_FCR = protein.FCR
-    if target_kappa is None:
-        target_kappa = initial_kappa
+    explicit_kappa = target_kappa is not None
+    if explicit_kappa:
+        validate_kappa_target(target_kappa)
+    else:
+        target_kappa = protein.kappa
 
 
     # step 2. Modify FCR. We want to change as few residues as possible. 
@@ -1126,6 +1161,10 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
                     index_to_change = np.random.choice(indices)
                     input_sequence = input_sequence[:index_to_change] + np.random.choice(['D', 'E']) + input_sequence[index_to_change + 1:]
 
+    kappa_defined = has_kappa_defined(input_sequence)
+    if explicit_kappa and not kappa_defined:
+        raise GooseInputError('An explicit kappa target requires a variant with at least six residues and both charge signs.')
+
     # Step 4: Optimize hydropathy. First do within class to minimize changes to chemistry. 
     if target_hydropathy is not None:
         input_sequence = optimize_hydropathy_within_class(
@@ -1168,23 +1207,14 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
                 input_sequence = input_sequence[0]  # Get the first sequence from the list
 
     # Step 5: Optimize kappa
-    if target_kappa is not None:
-        if target_kappa > 0:
-            input_sequence = optimize_kappa(
-                [input_sequence],
-                target_kappa=target_kappa,
-                num_iterations=max_iterations,
-                kappa_tolerance=kappa_tolerance,
-                inputting_matrix=False,
-                convert_input_seq_to_matrix=True,
-                return_when_num_hit=1,
-                avoid_shuffle=True,
-                num_copies=10
-            )
-            if input_sequence is None:
-                return None
-            if isinstance(input_sequence, list) and len(input_sequence) > 0:
-                input_sequence = input_sequence[0]
+    if kappa_defined and (explicit_kappa or target_kappa > 0):
+        optimized = optimize_kappa(
+            [input_sequence], target_kappa=target_kappa, num_iterations=max_iterations,
+            kappa_tolerance=kappa_tolerance, inputting_matrix=False,
+            convert_input_seq_to_matrix=True, return_when_num_hit=1,
+            avoid_shuffle=True, num_copies=10,
+        )
+        return optimized[0] if optimized else None
     
     return input_sequence
 
@@ -1230,6 +1260,9 @@ def change_any_properties_sequence(sequence,
     
     # Step 1: Calculate initial properties
     initial_protein = Protein(sequence)
+    explicit_kappa = target_kappa is not None
+    if explicit_kappa:
+        validate_kappa_target(target_kappa)
     if target_FCR is None:
         target_FCR = initial_protein.FCR
     if target_NCPR is None:
@@ -1240,8 +1273,14 @@ def change_any_properties_sequence(sequence,
                                            target_FCR=target_FCR,
                                            target_NCPR=target_NCPR,
                                            hydropathy_tolerance=hydropathy_tolerance,
-                                           kappa_tolerance=kappa_tolerance)
-    
+                                           kappa_tolerance=kappa_tolerance,
+                                           preserve_kappa=not explicit_kappa)
+    if sequence is None:
+        return None
+    kappa_defined = has_kappa_defined(sequence)
+    if explicit_kappa and not kappa_defined:
+        raise GooseInputError('An explicit kappa target requires a variant with at least six residues and both charge signs.')
+
     # get current hydropathy
     current_hydropathy = Protein(sequence).hydrophobicity
     if target_hydropathy is None:
@@ -1276,34 +1315,16 @@ def change_any_properties_sequence(sequence,
         if isinstance(sequence, list) and len(sequence) > 0:
             sequence = sequence[0]  # Get the first sequence from the list
     
-    # now optimize kappa
-    # get current kappa
-    current_kappa = Protein(sequence).kappa
-    if target_kappa is None:
-        target_kappa = initial_protein.kappa
-
-    if abs(current_kappa-target_kappa) > kappa_tolerance:
-        # make sure we have charged residues otherwise no reason to optimzie kappa
-        if Protein(sequence).FCR != 0:
-            # make sure sequence has a net charge not equal to fraction charge.
-            if round(abs(Protein(sequence).NCPR),8) != round(Protein(sequence).FCR,8):
-                if target_kappa > 0:
-                    # optimize kappa
-                    # use kappa optimzer
-                    sequence = optimize_kappa(
-                        [sequence],
-                        target_kappa=target_kappa,
-                        kappa_tolerance=kappa_tolerance,
-                        return_when_num_hit=1,
-                        inputting_matrix=False,
-                        convert_input_seq_to_matrix=True,
-                        num_copies=10
-                    )
-                    if sequence is None or len(sequence) == 0:
-                        return None
-                    if isinstance(sequence, list) and len(sequence) > 0:
-                        sequence = sequence[0]  # Get the first sequence from the list
-    # return sequence
+    if kappa_defined:
+        if not explicit_kappa:
+            target_kappa = initial_protein.kappa
+        if (explicit_kappa or target_kappa > 0) and abs(Protein(sequence).kappa - target_kappa) > kappa_tolerance:
+            optimized = optimize_kappa(
+                [sequence], target_kappa=target_kappa, kappa_tolerance=kappa_tolerance,
+                return_when_num_hit=1, inputting_matrix=False,
+                convert_input_seq_to_matrix=True, num_copies=10,
+            )
+            return optimized[0] if optimized else None
     return sequence
 
 
@@ -1346,7 +1367,7 @@ def change_dimensions_sequence(sequence, increase_or_decrease, rg_or_re,
 
     if rg_or_re=='re':
         # If we are optimizing for radius of elongation (Re), we need to adjust the intervals accordingly
-        dim_intervals = np.linspace(get_min_re(len(sequence)), get_max_re(len(sequence)), num_attempts)
+        dim_intervals = np.linspace(get_min_re(len(sequence)), get_max_re(len(sequence)), num_intervals)
         individual_predictor = predict_re
         batch_predictor = batch_predict_re
     elif rg_or_re=='rg':
@@ -1375,17 +1396,14 @@ def change_dimensions_sequence(sequence, increase_or_decrease, rg_or_re,
     # Check if target_intervals is empty
     if len(target_intervals) == 0:
         if increase_or_decrease == 'increase':
-            closest_interval = [original_dims + (allowed_error+1)]
+            closest_interval = original_dims + allowed_error + 1
         elif increase_or_decrease == 'decrease':
-            closest_interval = [original_dims - (allowed_error+1)]
+            closest_interval = original_dims - allowed_error - 1
     else:
         # now we need to find the closest interval
         closest_interval = target_intervals[np.argmin(np.abs(target_intervals - original_dims))]
 
 
-    # Initialize variables to avoid scope issues
-    optimized_sequence = None
-    
     # attempt to make sequence
     for _ in range(num_attempts):
         # now use optimize_seq_dims
@@ -1397,25 +1415,15 @@ def change_dimensions_sequence(sequence, increase_or_decrease, rg_or_re,
 
         if optimized_sequence is None:
             continue  # If optimization failed, skip to the next attempt
-
-        # now get all sequences that are greater than original dimensions if increase or less than if decrease
+        if isinstance(optimized_sequence, str):
+            optimized_sequence = [optimized_sequence]
+        predicted = batch_predictor(optimized_sequence, return_seq2prediction=True)
         if increase_or_decrease == 'increase':
-            # predict the dimensions of the optimized sequence
-            potential_sequences = batch_predictor(optimized_sequence, return_seq2prediction=True)
-            # get sequences greater than the original dimensions
-            potential_sequences = {seq: rg for seq, rg in potential_sequences.items() if rg >= original_dims}
-        elif increase_or_decrease == 'decrease':
-            # predict the dimensions of the optimized sequence
-            potential_sequences = batch_predictor(optimized_sequence, return_seq2prediction=True)
-            # get sequences less than the original dimensions
-            potential_sequences = {seq: rg for seq, rg in potential_sequences.items() if rg <= original_dims}
-        
-        # if we have no sequences, continue to the next attempt
-        if len(potential_sequences) == 0:
-            continue
-
-    if len(potential_sequences) > 0:
-        return list(potential_sequences.keys())
+            candidates = [seq for seq, value in predicted.items() if value > original_dims]
+        else:
+            candidates = [seq for seq, value in predicted.items() if value < original_dims]
+        if candidates:
+            return candidates
     return None
 
 
