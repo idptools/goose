@@ -12,6 +12,15 @@ import metapredict as meta
 from goose.backend import parameters
 from goose.data.defined_aa_classes import aa_classes_by_aa
 
+# How far from a position that is below the disorder cutoff a residue can be for optimize_disorder
+# to move it (the number of positions, on both sides). The disorder of a position depends on the
+# residues around it, so the residues around a position with low disorder are moved, and not only
+# the residue at that position. In tests with sequences that GOOSE could not make disordered
+# (1,479 runs of optimize_disorder), 4 and 8 gave a disordered sequence equally often (278 and 277
+# runs) and 1 and 2 less often (235 and 254). Moving only the residues at positions below the
+# cutoff gave 191, and moving residues at any position 256.
+RESIDUES_AROUND_LOW_DISORDER = 4
+
 def optimize_disorder(input_sequence, disorder_cutoff=0.5,
                       max_iterations=100, preserve_charge_placement=True,
                       metapredict_version=3,
@@ -21,6 +30,13 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
     Function to optimize the disorder of a sequence. 
     Identifies regions that are below the disorder cutoff and moves residues around
     to try to increase the disorder of the sequence. 
+
+    In every iteration, residues in the regions with low disorder are swapped with residues
+    at the most disordered positions. If that raises the lowest disorder score of the
+    sequence, the new sequence is kept, and the iterations after it change that sequence
+    and use its disorder scores. A region with low disorder is a position that is below the
+    disorder cutoff and the RESIDUES_AROUND_LOW_DISORDER positions on each side of it.
+    Disorder is predicted once for the input sequence and once in every iteration.
 
     Parameters
     ----------
@@ -69,15 +85,10 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
     if len(potential_targets) == 0:
         return sequence
 
-    # set to True so we don't predict disorder on the first iteration
-    first_iteration = True
-
     # iterate through optimization attempts
     for _ in range(max_iterations):
-        if not first_iteration:
-            # find the region of the sequence below the disorder cutoff
-            disorder_scores = meta.predict_disorder(sequence, version=metapredict_version, device=device)
-            first_iteration = False
+        # disorder_scores is the disorder of the sequence that this iteration changes: the input
+        # sequence, or the best sequence that an earlier iteration found (see the end of the loop).
 
         # use vectorized operations to find top disordered indices
         # filter potential targets and get their disorder scores
@@ -108,16 +119,24 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
         # if all residues are above cutoff, return the sequence
         if len(low_disorder_indices) == 0:
             return sequence
+
+        # The residues that can be moved are the ones at the positions below the cutoff and the ones
+        # up to RESIDUES_AROUND_LOW_DISORDER positions away from them (see the comment at the constant).
+        near_low_disorder_mask = np.zeros(len(sequence), dtype=bool)
+        for low_disorder_index in low_disorder_indices:
+            start = max(0, low_disorder_index - RESIDUES_AROUND_LOW_DISORDER)
+            near_low_disorder_mask[start:low_disorder_index + RESIDUES_AROUND_LOW_DISORDER + 1] = True
+        near_low_disorder_indices = np.intersect1d(np.where(near_low_disorder_mask)[0], potential_targets)
             
         # randomly select how many changes to make in this iteration
-        per_round_iteration = random.randint(1, min(len(low_disorder_indices), len(top_disordered_indices)))
+        per_round_iteration = random.randint(1, min(len(near_low_disorder_indices), len(top_disordered_indices)))
         
         # if per_round_iteration is 0, skip this iteration
         if per_round_iteration == 0:
             continue
 
         # use numpy random choice for efficient sampling without replacement
-        indices_to_change = np.random.choice(low_disorder_indices, size=per_round_iteration, replace=False)
+        indices_to_change = np.random.choice(near_low_disorder_indices, size=per_round_iteration, replace=False)
         target_swaps = np.random.choice(top_disordered_indices, size=per_round_iteration, replace=False)
 
         # create sequence as list for efficient modification
@@ -143,6 +162,10 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
         if new_disorder_min > best_disorder_score:
             sequence = new_sequence
             best_disorder_score = new_disorder_min
+            # The next iterations change this sequence, so they use its disorder to find the most
+            # disordered positions and the positions that are below the cutoff, and not the disorder
+            # of the input sequence. Its disorder was just predicted, so it is not predicted again.
+            disorder_scores = cur_disorder
             # if the number of residues below cutoff is within allowed fraction, return
             if residues_below_cutoff <= allowed_res_below_cutoff:
                 return new_sequence
