@@ -67,7 +67,8 @@ def generate_class_library(length, num_copies=1, class_ranges=None,
         duplicate, and skipped counts. False suppresses the bar.
     **kwargs
         Forwarded to ``create.seq_by_classes``. Includes ``num_attempts``
-        (default 200), disorder settings, ``remaining_probabilities``, and
+        (default 200), disorder settings (with ``device``, the device that
+        disorder is predicted on), ``remaining_probabilities``, and
         ``max_class_fractions`` overrides, which also change default limits.
 
     Notes

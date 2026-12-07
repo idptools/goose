@@ -16,6 +16,8 @@ from threading import Lock
 
 import numpy as np
 
+from goose.backend import fast_kappa
+
 
 _NORMALIZATION_CACHE_SIZE = 4096
 _normalization_cache = OrderedDict()
@@ -293,10 +295,72 @@ def _composition_normalizations(length, count_pos, count_neg, *, ordered_sum):
             while len(_normalization_cache) > _NORMALIZATION_CACHE_SIZE:
                 _normalization_cache.popitem(last=False)
 
+    # If every sequence has the same composition (as when sequences are made for one FCR and
+    # NCPR), the values are the same for every sequence. Repeating them is much faster for many
+    # sequences than making the array from one tuple per sequence, and gives the same array.
+    if len(normalizations) == 1:
+        return np.repeat(np.array(normalizations[keys[0]])[:, np.newaxis], len(keys), axis=1)
     return np.array([normalizations[key] for key in keys]).T
 
 
-def kappa(seq_matrix, flatten=False, is_ternarized=False):
+def _kappa_with_numba(ternary_arrays, flatten, flatten_each_window):
+    """
+    Calculate kappa for ternarized sequences with the compiled functions in fast_kappa.
+
+    This does the same as the part of kappa() that comes after the sequences are ternarized and
+    returns exactly the same values. The charges are counted and the sliding windows are evaluated
+    by compiled code, which is much faster for a small number of sequences than the numpy code.
+
+    Parameters
+    ----------
+    ternary_arrays : np.ndarray
+        2D array of shape (n_sequences, sequence_length) with ternary charge values
+    flatten : bool
+        If True, kappa values above 1 will be set to 1
+    flatten_each_window : bool
+        If True, the kappa of each window size is set to 1 if it is above 1 before the two
+        are averaged
+
+    Returns
+    -------
+    np.ndarray
+        Array of kappa values (average of window sizes 5 and 6) for each sequence
+    """
+    n_sequences, seq_length = ternary_arrays.shape
+    # The compiled functions write their results to arrays that are passed in (see fast_kappa
+    # for why they do not return arrays).
+    pos_counts = np.empty(n_sequences, dtype=np.int64)
+    neg_counts = np.empty(n_sequences, dtype=np.int64)
+    fast_kappa.charge_counts(ternary_arrays, pos_counts, neg_counts)
+    valid_sequences = (pos_counts > 0) & (neg_counts > 0)
+    kappa_avg = np.full(n_sequences, -1.0)
+    n_valid = int(np.count_nonzero(valid_sequences))
+    if n_valid == 0:
+        return kappa_avg
+
+    # Only process valid sequences. If every sequence is valid, no copies are needed.
+    if n_valid == n_sequences:
+        valid_ternary = ternary_arrays
+    else:
+        valid_ternary = ternary_arrays[valid_sequences]
+        pos_counts = pos_counts[valid_sequences]
+        neg_counts = neg_counts[valid_sequences]
+
+    # the summation order is selected from the number of valid rows, as in kappa()
+    overall_asymmetry_5, deltamax_5, overall_asymmetry_6, deltamax_6 = _composition_normalizations(
+        seq_length, pos_counts, neg_counts, ordered_sum=n_valid <= 50 and seq_length <= 200,
+    )
+    valid_kappa = np.empty(n_valid)
+    fast_kappa.kappa_of_valid_sequences(
+        valid_ternary, overall_asymmetry_5, deltamax_5, overall_asymmetry_6, deltamax_6,
+        _window_asymmetry_lookup(5), _window_asymmetry_lookup(6), bool(flatten), bool(flatten_each_window),
+        valid_kappa,
+    )
+    kappa_avg[valid_sequences] = valid_kappa
+    return kappa_avg
+
+
+def kappa(seq_matrix, flatten=False, is_ternarized=False, flatten_each_window=False):
     """
     Calculate kappa for charged residues using dual windows (5 and 6) for maximum performance.
     
@@ -311,6 +375,11 @@ def kappa(seq_matrix, flatten=False, is_ternarized=False):
         If True, kappa values above 1 will be set to 1
     is_ternarized : bool, optional
         If True, seq_matrix is already in ternary format (1 for positive, -1 for negative, 0 for neutral)
+    flatten_each_window : bool, optional
+        If True, the kappa of each window size (5 and 6) is set to 1 if it is above 1 before the
+        two are averaged. This is how Sparrow calculates kappa. It only makes a difference for
+        sequences with many more charges of one sign than of the other. GOOSE's sequence generation
+        and kappa optimization use True, so that their kappa values are the values that Sparrow gives.
         
     Returns
     -------
@@ -328,6 +397,10 @@ def kappa(seq_matrix, flatten=False, is_ternarized=False):
         ternary_arrays = charge_matrix_to_ternary(seq_matrix)
     else:
         ternary_arrays = seq_matrix.astype(np.int8)
+
+    # The rest of this function is also available as compiled code that returns the same values.
+    if fast_kappa.USE_NUMBA:
+        return _kappa_with_numba(ternary_arrays, flatten, flatten_each_window)
     
     # Check for valid sequences ONCE with faster operations
     pos_counts = np.sum(ternary_arrays == 1, axis=1)
@@ -381,6 +454,9 @@ def kappa(seq_matrix, flatten=False, is_ternarized=False):
         
         kappa_5_valid = delta_5[both_valid] * inv_deltamax_5
         kappa_6_valid = delta_6[both_valid] * inv_deltamax_6
+        if flatten_each_window:
+            kappa_5_valid = np.minimum(kappa_5_valid, 1.0)
+            kappa_6_valid = np.minimum(kappa_6_valid, 1.0)
         kappa_avg_valid = (kappa_5_valid + kappa_6_valid) * 0.5
         
         if flatten:
@@ -421,7 +497,9 @@ def _small_composition_kappas(length, positive, negative):
                 patterns[row, list(negatives)] = -1
                 row += 1
 
-    return np.unique(kappa(patterns, is_ternarized=True))
+    # Score the patterns as the kappa optimizer does (and as Sparrow does): the kappa of each
+    # window size is set to 1 if it is above 1.
+    return np.unique(kappa(patterns, is_ternarized=True, flatten_each_window=True))
 
 
 def kappa_target_is_unreachable(length, positive, negative, target, tolerance):
@@ -432,3 +510,255 @@ def kappa_target_is_unreachable(length, positive, negative, target, tolerance):
     # Translation and the larger scoring batch can change floating-point
     # summation order. Defer ties to the optimizer's original tolerance check.
     return not bool(np.any(np.abs(scores - target) <= tolerance + 1e-12))
+
+
+# Number of residues that the calculation of the lowest kappa keeps track of. With the last 5
+# residues of a sequence, every window of 5 or 6 residues that a new residue completes is known.
+_LOWEST_KAPPA_HISTORY = 5
+_LOWEST_KAPPA_NUM_HISTORIES = 3 ** _LOWEST_KAPPA_HISTORY
+# The lowest kappa is only calculated if the size of its table times the sequence length is at
+# most this value. A calculation of that size takes about half a second. For larger sequences
+# the lowest kappa is not known.
+_LOWEST_KAPPA_MAX_TABLE_STEPS = 2e8
+
+
+@lru_cache(maxsize=None)
+def _history_charge_counts():
+    """
+    Get the number of positive and negative residues in the most recent residues of every history.
+
+    A history is the last 5 residues of a sequence, written as a number in base 3 (0 for a neutral,
+    1 for a positive and 2 for a negative residue) with the most recent residue as the lowest digit.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        Two arrays of shape (number of histories, 5). Column k - 1 holds the number of positive
+        (first array) or negative (second array) residues in the k most recent residues.
+    """
+    histories = np.arange(_LOWEST_KAPPA_NUM_HISTORIES)
+    residues = np.stack([(histories // 3 ** back) % 3 for back in range(_LOWEST_KAPPA_HISTORY)], axis=1)
+    return np.cumsum(residues == 1, axis=1), np.cumsum(residues == 2, axis=1)
+
+
+def _lowest_kappa_window_costs(length, positive, negative, window_size):
+    """
+    Get what every window of one window size adds to kappa.
+
+    The kappa of a window size is the sum over all windows of (window asymmetry - overall
+    asymmetry)^2, divided by the number of windows and by deltamax. The asymmetry of a window
+    only depends on the number of positive and negative residues in the window.
+
+    Parameters
+    ----------
+    length : int
+        Length of the sequence
+    positive : int
+        Number of positive residues in the sequence
+    negative : int
+        Number of negative residues in the sequence
+    window_size : int
+        Size of the sliding window (5 or 6)
+
+    Returns
+    -------
+    tuple or None
+        (step_costs, end_costs, outside_cost). step_costs[residue][history] is what the window
+        adds that is completed when the residue (0 neutral, 1 positive, 2 negative) follows the
+        history. end_costs[history] is what the windows add that run past the end of a sequence
+        that ends with the history. outside_cost is what the two windows add that are completely
+        outside of the sequence. None if kappa is not defined for the composition.
+    """
+    positive_recent, negative_recent = _history_charge_counts()
+    count_pos, count_neg = np.array([positive]), np.array([negative])
+    overall_asymmetry = _global_asymmetry_from_counts(count_pos, count_neg, length + 2 * window_size)
+    deltamax = _deltamax_from_counts(length, count_pos, count_neg, window_size, overall_asymmetry, ordered_sum=False)
+    if deltamax[0] <= 0:
+        return None
+    window_asymmetry = _window_asymmetry_lookup(window_size).reshape(window_size + 1, window_size + 1)
+    # the windows are counted over the sequence with a wing of neutral positions on both sides
+    num_windows = length + window_size + 1
+    costs = (window_asymmetry - overall_asymmetry[0]) ** 2 / (num_windows * deltamax[0])
+
+    # the window that a new residue completes holds that residue and the window_size - 1 residues before it
+    step_costs = [costs[positive_recent[:, window_size - 2] + (residue == 1),
+                        negative_recent[:, window_size - 2] + (residue == 2)] for residue in range(3)]
+    # the windows that run into the wing after the sequence hold its last 1 to window_size - 1 residues
+    end_costs = np.zeros(_LOWEST_KAPPA_NUM_HISTORIES)
+    for num_residues in range(1, window_size):
+        end_costs += costs[positive_recent[:, num_residues - 1], negative_recent[:, num_residues - 1]]
+    return step_costs, end_costs, 2 * costs[0, 0]
+
+
+def _lowest_total_cost(length, num_neutral, num_positive, num_negative, step_costs, end_costs):
+    """
+    Get the lowest total cost over all orders of the residues of a sequence.
+
+    The orders are built one residue at a time. For every history and every number of residues
+    that have been used, only the lowest cost of all orders that end that way is kept, because
+    what the remaining residues add does not depend on anything else. This gives the lowest total
+    cost of all orders without looking at each of them. The two rarest of the three kinds of
+    residues are counted in the table (the number of residues of the third kind follows from the
+    position), which keeps the table small for sequences that are nearly all charged.
+
+    Parameters
+    ----------
+    length : int
+        Length of the sequence
+    num_neutral : int
+        Number of neutral residues
+    num_positive : int
+        Number of positive residues
+    num_negative : int
+        Number of negative residues
+    step_costs : list of np.ndarray
+        step_costs[residue][history] is the cost of adding the residue after the history
+    end_costs : np.ndarray
+        end_costs[history] is the cost of ending the sequence with the history
+
+    Returns
+    -------
+    float
+        The lowest total cost
+    """
+    counts = (num_neutral, num_positive, num_negative)
+    first, second, _ = sorted(range(3), key=lambda kind: counts[kind])
+    size_first, size_second = counts[first] + 1, counts[second] + 1
+    num_histories = _LOWEST_KAPPA_NUM_HISTORIES
+
+    # lowest cost for every (history, residues of the first kind used, residues of the second kind used).
+    # Before the sequence there are only neutral positions (the wing), which is history 0.
+    table = np.full((num_histories, size_first, size_second), np.inf)
+    table[0, 0, 0] = 0.0
+    for _ in range(length):
+        new_table = np.full((num_histories // 3, 3, size_first, size_second), np.inf)
+        for residue in range(3):
+            # histories that only differ in their oldest residue become the same history
+            candidates = (table + step_costs[residue][:, np.newaxis, np.newaxis]).reshape(
+                3, num_histories // 3, size_first, size_second)
+            lowest = candidates.min(axis=0)
+            if residue == first:
+                new_table[:, residue, 1:, :] = lowest[:, :-1, :]
+            elif residue == second:
+                new_table[:, residue, :, 1:] = lowest[:, :, :-1]
+            else:
+                new_table[:, residue] = lowest
+        table = new_table.reshape(num_histories, size_first, size_second)
+    # Only the orders that have used all residues of the first and the second kind are complete. The
+    # rest of their positions hold the third kind, so they have the right number of it as well.
+    return float(np.min(table[:, counts[first], counts[second]] + end_costs))
+
+
+def lowest_kappa_table_steps(length, positive, negative):
+    """
+    Get the size of the table that the lowest kappa is calculated with times the sequence length.
+
+    The time that lowest_possible_kappa takes is proportional to this number (about half a
+    second for _LOWEST_KAPPA_MAX_TABLE_STEPS).
+
+    Parameters
+    ----------
+    length : int
+        Length of the sequence
+    positive : int
+        Number of positive residues in the sequence
+    negative : int
+        Number of negative residues in the sequence
+
+    Returns
+    -------
+    int
+        Number of entries of the table times the sequence length
+    """
+    rarest, second_rarest, _ = sorted((length - positive - negative, positive, negative))
+    return _LOWEST_KAPPA_NUM_HISTORIES * (rarest + 1) * (second_rarest + 1) * length
+
+
+def _lowest_kappa_is_calculated(length, positive, negative):
+    """Check that kappa is defined for the composition and that the calculation is not too large."""
+    if length < 6 or min(positive, negative) < 1 or positive + negative > length:
+        return False
+    return lowest_kappa_table_steps(length, positive, negative) <= _LOWEST_KAPPA_MAX_TABLE_STEPS
+
+
+@lru_cache(maxsize=256)
+def lowest_possible_kappa(length, positive, negative):
+    """
+    Get the lowest kappa that the residues of a sequence can have in any order.
+
+    kappa only depends on which positions hold a positive, a negative or a neutral residue, so the
+    lowest kappa only depends on the length of a sequence and on its number of positive and negative
+    residues. It is calculated without a search (see _lowest_total_cost). kappa is calculated as
+    Sparrow calculates it, with the kappa of each window size set to 1 if it is above 1.
+
+    Parameters
+    ----------
+    length : int
+        Length of the sequence
+    positive : int
+        Number of positive residues in the sequence
+    negative : int
+        Number of negative residues in the sequence
+
+    Returns
+    -------
+    float or None
+        The lowest kappa. No order of the residues has a kappa below it. If it is 0.5 or lower,
+        it is the kappa of the order with the lowest kappa. If it is higher, the kappa of the
+        order with the lowest kappa can be slightly higher than the value that is returned.
+        None if kappa is not defined for the composition or if the calculation would be too
+        large (see _LOWEST_KAPPA_MAX_TABLE_STEPS).
+    """
+    if not _lowest_kappa_is_calculated(length, positive, negative):
+        return None
+    num_neutral = length - positive - negative
+    window_costs = [_lowest_kappa_window_costs(length, positive, negative, window_size) for window_size in (5, 6)]
+    if None in window_costs:
+        return None
+    (step_5, end_5, outside_5), (step_6, end_6, outside_6) = window_costs
+
+    # lowest average of the two window sizes without setting values above 1 to 1
+    average_step = [0.5 * (step_5[residue] + step_6[residue]) for residue in range(3)]
+    lowest_average = _lowest_total_cost(length, num_neutral, positive, negative, average_step,
+                                        0.5 * (end_5 + end_6)) + 0.5 * (outside_5 + outside_6)
+    if lowest_average <= 0.5:
+        # An order with a window size above 1 has a kappa of at least 0.5 (that window size
+        # counts as 1), so no order is below the lowest average.
+        return lowest_average
+    # An order either has both window sizes at 1 or below, so that its kappa is at least the lowest
+    # average, or one window size counts as 1 and the other one is at least its own lowest value.
+    lowest_window = min(_lowest_total_cost(length, num_neutral, positive, negative, step_5, end_5) + outside_5,
+                        _lowest_total_cost(length, num_neutral, positive, negative, step_6, end_6) + outside_6)
+    return min(lowest_average, 0.5 + 0.5 * min(1.0, lowest_window))
+
+
+def kappa_target_is_below_lowest_kappa(length, positive, negative, target, tolerance):
+    """
+    Check if a kappa target cannot be reached because every order of the residues of a sequence
+    has a higher kappa.
+
+    Parameters
+    ----------
+    length : int
+        Length of the sequence
+    positive : int
+        Number of positive residues in the sequence
+    negative : int
+        Number of negative residues in the sequence
+    target : float
+        Target kappa value
+    tolerance : float
+        Acceptable difference from the target kappa
+
+    Returns
+    -------
+    bool
+        True if no order of the residues is within tolerance of the target. False if there can
+        be one, which includes the sequences that the lowest kappa is not calculated for.
+    """
+    lowest = lowest_possible_kappa(int(length), int(positive), int(negative))
+    if lowest is None:
+        return False
+    # The lowest kappa is added up in a different order than kappa() adds up the same values, so
+    # the two can differ in the last digits. A target that is that close is left to the optimizer.
+    return bool(target + tolerance < lowest - 1e-9)

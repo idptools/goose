@@ -12,12 +12,25 @@ import numpy as np
 from typing import List
 from goose.backend import parameters
 from goose.backend_property_calculation.calculate_kappa import (
-    charge_matrix_to_ternary, kappa, kappa_target_is_unreachable,
+    charge_matrix_to_ternary, kappa, kappa_target_is_below_lowest_kappa, kappa_target_is_unreachable,
+    lowest_kappa_table_steps,
 )
 from goose.backend_property_calculation.calculate_properties_batch import sequences_to_matrices, matrices_to_sequences
 from goose.backend_property_optimization.helper_functions import shuffle_sequence_return_matrix
 from goose.backend_property_optimization.minimize_kappa import efficient_kappa_minimization
 from goose.backend_property_optimization.modify_kappa import increase_kappa, decrease_kappa, increase_kappa_aggressive
+
+# optimize_kappa checks if the sequences that have not reached the target kappa can reach it at all,
+# which needs the lowest kappa that their charged residues can have (see lowest_possible_kappa in
+# calculate_kappa). The keys are the numbers of iterations after which the check is made. The lowest
+# kappa takes longer to calculate for longer sequences and has to be calculated for every different
+# number of charged residues, so the values are how large the calculations for the sequences can be
+# together (see lowest_kappa_table_steps) for the check to be made at that point. After 50 iterations
+# the check is only made if it takes up to about 0.03 seconds, after 200 iterations if it takes up to
+# about half a second. Optimizations that reach their target need far fewer iterations in nearly all
+# cases (99 of 100 optimizations in ordinary requests took 14 or fewer), so the lowest kappa is not
+# calculated for them.
+LOWEST_KAPPA_CHECKS = {50: 1e7, 200: 2e8}
 
 def optimize_kappa(sequence, target_kappa, 
                               num_copies: int = 10,
@@ -48,6 +61,9 @@ def optimize_kappa(sequence, target_kappa,
             If not None, return when this number of sequences are within tolerance
         only_return_within_tolerance (bool): If True, only return sequences within tolerance.
             if False, return all sequences, even if they are not within tolerance.
+            If True, the optimization also stops early if the sequences that have not reached the
+            target cannot reach it because the target is below the lowest kappa that their charged
+            residues can have (see LOWEST_KAPPA_CHECKS).
         convert_input_seq_to_matrix (bool): If True, convert input sequence to matrix format before processing.
         inputting_matrix (bool): If True, inputting something ready to go. 
         avoid_shuffle (bool): If True, avoid shuffling sequences.
@@ -99,8 +115,12 @@ def optimize_kappa(sequence, target_kappa,
     # Ternarize the sequences (only once at the start)
     ternarized_sequences = charge_matrix_to_ternary(sequence_matrix)
 
-    # Calculate initial kappa values for all sequences
-    kappa_values = kappa(ternarized_sequences, is_ternarized=True)
+    # Calculate initial kappa values for all sequences. Every kappa value in this function is
+    # calculated with flatten_each_window=True, which sets the kappa of each window size (5 and 6)
+    # to 1 if it is above 1. This is how Sparrow calculates kappa, so the sequences that are
+    # returned are within tolerance of the kappa that Sparrow gives for them. It only makes a
+    # difference for sequences with many more charges of one sign than of the other.
+    kappa_values = kappa(ternarized_sequences, is_ternarized=True, flatten_each_window=True)
 
     # remove all sequences that have kappa values equal to -1
     valid_indices = np.where(kappa_values != -1)[0]
@@ -155,6 +175,29 @@ def optimize_kappa(sequence, target_kappa,
         # if we are stopping at a specific number of successes...
         if np.sum(reached_target) >= return_when_num_hit:
             break
+
+        # After a number of iterations (see LOWEST_KAPPA_CHECKS), check if the sequences that have
+        # not reached the target can reach it at all. Swaps and shuffles keep the number of positive
+        # and negative residues of a sequence. If the target is below the lowest kappa that those
+        # residues can have in any order, more iterations cannot get the sequence to the target.
+        # This can only be the case if every sequence that has not reached the target has a kappa
+        # above it, so the lowest kappa is not calculated if a sequence still needs a higher kappa.
+        if num_it in LOWEST_KAPPA_CHECKS and only_return_within_tolerance and not np.any(needs_increase):
+            not_reached = modified_sequences[~reached_target]
+            length = not_reached.shape[1]
+            positive_counts = np.count_nonzero(not_reached == 1, axis=1).tolist()
+            negative_counts = np.count_nonzero(not_reached == -1, axis=1).tolist()
+            charge_counts = set(zip(positive_counts, negative_counts))
+            # the check is only made if the calculations are small enough for this number of iterations
+            if sum(lowest_kappa_table_steps(length, positive, negative)
+                   for positive, negative in charge_counts) <= LOWEST_KAPPA_CHECKS[num_it]:
+                # The check ends at the first sequence that can reach the target. The sequences with
+                # the most even numbers of positive and negative residues are the most likely to be
+                # able to have a low kappa, so they are checked first.
+                charge_counts = sorted(charge_counts, key=lambda counts: abs(counts[0] - counts[1]) / (counts[0] + counts[1]))
+                if all(kappa_target_is_below_lowest_kappa(length, positive, negative, target_kappa, kappa_tolerance)
+                       for positive, negative in charge_counts):
+                    break
         
         # Process sequences that need kappa increased
         increase_indices = np.where(needs_increase)[0]
@@ -195,7 +238,7 @@ def optimize_kappa(sequence, target_kappa,
                         # Shuffle it so that the next iterations start from a new arrangement.
                         # This is done even if avoid_shuffle is True because otherwise the
                         # minimization is called over and over on a sequence it cannot improve.
-                        if kappa(result, is_ternarized=True)[0] > kappa_values[idx] - 1e-6:
+                        if kappa(result, is_ternarized=True, flatten_each_window=True)[0] > kappa_values[idx] - 1e-6:
                             # the first sequence that is returned is not shuffled, so we take the second one.
                             result = shuffle_sequence_return_matrix(result[:1], num_shuffles=2, fixed_indices=fixed_indices)[1:]
                     modified_sequences[idx] = result[0]
@@ -203,7 +246,7 @@ def optimize_kappa(sequence, target_kappa,
         # Recalculate kappa for sequences that haven't reached target
         recalc_indices = np.where(~reached_target)[0]
         if len(recalc_indices) > 0:
-            current_kappa = kappa(modified_sequences[recalc_indices], is_ternarized=True)
+            current_kappa = kappa(modified_sequences[recalc_indices], is_ternarized=True, flatten_each_window=True)
 
             # Check for stagnation with small tolerance to avoid floating point precision issues
             if np.all(np.abs(current_kappa - prev_kappa_values[recalc_indices]) < 1e-6):
@@ -249,24 +292,28 @@ def optimize_kappa(sequence, target_kappa,
                 # reset num_not_improved
                 num_not_improved=0
                 
-    # Convert ternarized sequences back to amino acid sequences
-    if inputting_matrix==False:
-        modified_amino_sequences = optimized_convert_ternarized_to_amino(modified_sequences, sequence, fixed_indices=fixed_indices)
-    else:
-        modified_amino_sequences=[]
-        for n, s in enumerate(sequence):
-            cur_ternarized_seq = np.array([modified_sequences[n]])
-            modified_amino_sequences.append(optimized_convert_ternarized_to_amino(cur_ternarized_seq, s, fixed_indices=fixed_indices)[0])
-
-
+    # Figure out which sequences to return. Only those sequences need to be converted
+    # back to amino acid sequences, which is faster than converting all of them.
     if only_return_within_tolerance:
         # sort sequences by closest to target kappa
         sorted_indices = np.argsort(np.abs(kappa_values - target_kappa))
         # return those within tolerance in sorted order
-        modified_amino_sequences = [modified_amino_sequences[i] for i in sorted_indices if abs(kappa_values[i] - target_kappa) <= kappa_tolerance]
-        #print(modified_amino_sequences)
-        if modified_amino_sequences == []:
+        indices_to_return = [i for i in sorted_indices if abs(kappa_values[i] - target_kappa) <= kappa_tolerance]
+        if indices_to_return == []:
             return None
+    else:
+        indices_to_return = list(range(len(modified_sequences)))
+
+    # Convert ternarized sequences back to amino acid sequences
+    if inputting_matrix==False:
+        modified_amino_sequences = optimized_convert_ternarized_to_amino(modified_sequences[indices_to_return], sequence, fixed_indices=fixed_indices)
+    else:
+        modified_amino_sequences=[]
+        for n in indices_to_return:
+            cur_ternarized_seq = np.array([modified_sequences[n]])
+            modified_amino_sequences.append(optimized_convert_ternarized_to_amino(cur_ternarized_seq, sequence[n], fixed_indices=fixed_indices)[0])
+
+    #print(modified_amino_sequences)
     return modified_amino_sequences
 
 

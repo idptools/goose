@@ -1,10 +1,15 @@
 import random
 
+import torch
 from sparrow.predictors import batch_predict
 from sparrow.protein import Protein
 from goose.backend import parameters
 
+# The predictions for a single sequence are made without gradient tracking (torch.no_grad).
+# The values are exactly the same and the predictions take a little over half the time.
+@torch.no_grad()
 def predict_rg(sequence): return Protein(sequence).predictor.radius_of_gyration(use_scaled=True)
+@torch.no_grad()
 def predict_re(sequence): return Protein(sequence).predictor.end_to_end_distance(use_scaled=True)
 def batch_predict_rg(sequences,show_progress_bar=False, return_seq2prediction=False,
                         batch_size=32): 

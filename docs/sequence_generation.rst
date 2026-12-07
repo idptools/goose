@@ -112,6 +112,8 @@ The only required argument is the length, which must be between the minimum and 
 
 15. ``max_kappa_iterations``: Optional positive integer limiting kappa optimization iterations per batch. ``None`` keeps the optimizer default of 20000. Each iteration can perform several charge rearrangements.
 
+16. ``device``: The device that MetaPredict predicts disorder on. The default is ``'cpu'``. You can set it to ``'mps'`` (the GPU of an Apple computer), ``'cuda'``, or ``'cuda:N'`` (the CUDA GPU with index N). See *Specifying the device for disorder prediction* below.
+
 To keep exploratory searches short, limit both outer attempts and inner
 iterations. For example, ``attempts=1, max_hydropathy_iterations=100,
 max_kappa_iterations=100``. Smaller limits may miss targets that a longer
@@ -125,6 +127,42 @@ residues with at most 4,096 such arrangements. Equivalently shifted patterns
 are scored once. An unreachable target raises ``GooseFail``
 without consuming the attempt budget. A reachable target still has to pass
 the generation and disorder checks.
+
+GOOSE calculates kappa in the same way as SPARROW, so the kappa of a generated
+sequence is the value that ``analyze.properties`` reports for it. For each of
+the two window sizes that kappa is averaged over (5 and 6), a value above 1 is
+set to 1. This only happens in sequences with many more charges of one sign
+than of the other. If nearly all residues are charged and only a few of them
+have the rarer charge, kappa hardly depends on the order of the residues. For
+example, with 98 positive and 2 negative residues in a sequence of 100, every
+order has a kappa between 0.94 and 1, so a lower kappa cannot be made.
+
+More generally, the more of the charged residues have the same sign, the
+higher the lowest kappa that any order of the residues has. In a sequence of
+100 residues, the lowest kappa is about 0.003 with 15 positive and 15 negative
+residues, 0.03 with 24 and 6, 0.12 with 72 and 8, and 0.56 with 90 and 10.
+GOOSE calculates this lowest kappa directly (without trying orders) once a
+kappa optimization has run for 50 iterations without reaching the target, or
+for 200 iterations if the sequence is long enough for the calculation to take
+more than a few hundredths of a second. If the target is further below the
+lowest kappa than ``kappa_tolerance``, the optimization stops. If ``FCR`` and
+``NCPR`` are both specified, ``GooseFail`` is raised with the lowest kappa in
+the message and the remaining attempts are not used:
+
+.. code-block:: python
+
+    create.sequence(100, FCR=1.0, NCPR=0.8, kappa=0.1)
+    # GooseFail: Kappa 0.1 is unreachable within tolerance 0.03 for 90 positive and 10
+    # negative residues at length 100. No order of these residues has a kappa below 0.557.
+
+The lowest kappa is not calculated if that would take more than about half a
+second. This is the case for long sequences in which at least two of the three
+kinds of residues (positive, negative, uncharged) are common, for example 200
+residues with 67 positive and 67 negative residues. If only one of ``FCR`` and
+``NCPR`` is specified, the sequences that GOOSE tries have different numbers
+of charged residues, and the lowest kappa is only calculated if that is quick
+for all of them together. A target that is within ``kappa_tolerance`` of the
+lowest kappa is still attempted, and can take a long time to reach.
 
 
 Examples of sequence generation by properties
@@ -248,6 +286,34 @@ You cannot have values for NCPR where the absolute value of NCPR is greater than
     'RDRFSEYKNTKEQAFDSYQLERHKERESQTRKRHRPQREKQRPDGERHKHEFMEWKLERRRCTEDGDKEFRLQALGRCESPIGMQMHTPDIADPKRDRRN'
 
 
+**Specifying the device for disorder prediction:**
+
+GOOSE checks the disorder of the sequences that it makes with MetaPredict, and by default it does that on the CPU.
+To use a GPU, set ``device`` to ``'mps'`` (the GPU of an Apple computer), ``'cuda'``, or ``'cuda:N'`` (the CUDA GPU
+with index N):
+
+.. code-block:: python
+
+    create.sequence(100, hydropathy=2.5, device='mps')
+
+Things to know about ``device``:
+
+- The CPU is the default because GOOSE checks a few sequences at a time, and a GPU takes time for every call no
+  matter how few sequences are in it. In tests on an Apple computer (sequences of 100 residues), one call of
+  MetaPredict took about 85 milliseconds on ``'mps'``. The CPU took 4 milliseconds for 5 sequences and 29
+  milliseconds for 125, and was only slower than the GPU for about 500 sequences or more in one call.
+  ``create.sequence(100)`` took 5 milliseconds with the default and 80 milliseconds with ``device='mps'``.
+  CUDA GPUs were not tested.
+- Without a device, MetaPredict 3.1 picks a GPU if there is one. GOOSE therefore always tells MetaPredict which
+  device to use.
+- Disorder scores can differ by 0.0001 between devices, so a sequence that is made with a seed can differ between
+  devices. In tests that happened for one long optimization, and not for 192 seeded sequences, variants, libraries
+  and short optimizations.
+- An error is raised if the device is not available on your computer.
+- Every function in ``create`` takes ``device``, including ``create.variant()``. So do the library functions and
+  the disorder properties of the ``SequenceOptimizer`` (``FractionDisorder`` and ``MatchSequenceDisorder``).
+
+
 **Specifying additional parameters:**
 
 .. code-block:: python
@@ -343,6 +409,8 @@ In addition to specifying the specific amino acid fractions, other parameters ca
 
 10. ``batch_size``: Number of sequences to generate in each batch.
 
+11. ``device``: The device that MetaPredict predicts disorder on. The default is ``'cpu'``. See *Specifying the device for disorder prediction* above.
+
 
 Examples of Sequence Generation by Fractions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -419,6 +487,7 @@ All class fractions should be between 0 and 1. Additional parameters include:
 - ``strict_disorder``: Whether to use strict disorder checking (default: False)
 - ``disorder_cutoff``: Disorder threshold for sequence validation (default: from parameters)
 - ``metapredict_version``: Version of MetaPredict to use (default: 3)
+- ``device``: Device that MetaPredict predicts disorder on (default: ``'cpu'``). See *Specifying the device for disorder prediction* above.
 - ``max_consecutive_ordered``: Maximum consecutive ordered residues allowed
 - ``max_total_ordered``: Maximum fraction of ordered residues allowed
 - ``remaining_probabilities``: Custom amino acid probabilities for sequence generation. This controls the probabilities for amino acids not covered by class specifications. This can be either:
@@ -473,6 +542,8 @@ The ``create.seq_by_rg()`` and ``create.seq_by_re()`` functions let you create s
 8. ``max_consecutive_ordered``: Maximum number of consecutive ordered residues allowed in the sequence. Default value comes from the parameters module.
 
 9. ``max_total_ordered``: Maximum fraction of ordered residues allowed in the sequence. Default value comes from the parameters module.
+
+10. ``device``: The device that MetaPredict predicts disorder on. The default is ``'cpu'``. See *Specifying the device for disorder prediction* above.
 
 Examples of generating sequences by specifying Rg or Re
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -548,7 +619,7 @@ Choose the appropriate function based on your needs:
 - **Flexibility**: Low - focused on dimensional properties
 
 **Parameter Compatibility**:
-- All functions support disorder-related parameters (``disorder_cutoff``, ``strict_disorder``, ``metapredict_version``)
+- All functions support disorder-related parameters (``disorder_cutoff``, ``strict_disorder``, ``metapredict_version``, ``device``)
 - Most functions support sequence generation parameters (``attempts``, ``return_all_sequences``, ``batch_size``)
 - Dimensional functions (``seq_by_rg``, ``seq_by_re``) have specialized parameters for size control
 

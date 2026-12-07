@@ -3,6 +3,7 @@ Code for kappa minimzation. Going to attempt a different strategy
 because the current one is insufficient. 
 '''
 import numpy as np
+from goose.backend import fast_kappa
 from goose.backend_property_calculation.calculate_kappa import global_asymmetry, kappa
 
 
@@ -105,8 +106,10 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
     else:
         modifiable_indices = np.arange(seq_length)
     
-    # Calculate initial kappa scores
-    current_kappa = kappa(ternary_seqs, is_ternarized=True)
+    # Calculate initial kappa scores. Every kappa value in this function is calculated with
+    # flatten_each_window=True (the kappa of each window size is set to 1 if it is above 1),
+    # which is how Sparrow calculates kappa and how the kappa optimizer calculates it.
+    current_kappa = kappa(ternary_seqs, is_ternarized=True, flatten_each_window=True)
 
     # set best_sequences to a copy of the starting sequences. This needs to be
     # a copy because ternary_seqs is modified in place during the optimization.
@@ -124,6 +127,17 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
     
     # Pre-compute charged positions for all sequences (done once)
     all_charged_positions = precompute_charged_positions(ternary_seqs, modifiable_indices)
+
+    # The compiled functions that find and evaluate the swaps (fast_kappa) need to know which
+    # positions are fixed as an array of True and False.
+    use_compiled_functions = fast_kappa.can_be_used_for(ternary_seqs)
+    if use_compiled_functions:
+        is_fixed = np.zeros(seq_length, dtype=bool)
+        if fixed_indices is not None:
+            is_fixed[fixed_indices] = True
+        # arrays that swap_candidates writes the positions to that it finds
+        outside_positions = np.empty(seq_length, dtype=np.int64)
+        inside_positions = np.empty(seq_length, dtype=np.int64)
     
     # main loop
     for iteration in range(max_iterations):
@@ -161,26 +175,36 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
                 
                 # Vectorized approach: process all moves for each from_pos
                 for from_pos in window_charged_pos:
-                    from_charge = ternary_seqs[seq_idx, from_pos]
-                    
-                    # Find all positions with different charges (vectorized)
-                    different_charges = np.where(ternary_seqs[seq_idx] != from_charge)[0]
-                    different_charges = different_charges[different_charges != from_pos]
-                    
-                    # Filter out fixed indices from potential swap targets
-                    if fixed_indices is not None:
-                        different_charges = different_charges[~np.isin(different_charges, fixed_indices)]
-                    
-                    if len(different_charges) == 0:
-                        continue
-                    
-                    # Smart sampling: prioritize positions outside current window
-                    outside_window = different_charges[
-                        (different_charges < window_start) | (different_charges >= window_end)
-                    ]
-                    inside_window = different_charges[
-                        (different_charges >= window_start) & (different_charges < window_end)
-                    ]
+                    if use_compiled_functions:
+                        # Compiled version of the else branch. It finds the same positions.
+                        num_outside, num_inside = fast_kappa.swap_candidates(
+                            ternary_seqs[seq_idx], from_pos, window_start, window_end, is_fixed,
+                            outside_positions, inside_positions)
+                        if num_outside == 0 and num_inside == 0:
+                            continue
+                        outside_window = outside_positions[:num_outside]
+                        inside_window = inside_positions[:num_inside]
+                    else:
+                        from_charge = ternary_seqs[seq_idx, from_pos]
+
+                        # Find all positions with different charges (vectorized)
+                        different_charges = np.where(ternary_seqs[seq_idx] != from_charge)[0]
+                        different_charges = different_charges[different_charges != from_pos]
+
+                        # Filter out fixed indices from potential swap targets
+                        if fixed_indices is not None:
+                            different_charges = different_charges[~np.isin(different_charges, fixed_indices)]
+
+                        if len(different_charges) == 0:
+                            continue
+
+                        # Smart sampling: prioritize positions outside current window
+                        outside_window = different_charges[
+                            (different_charges < window_start) | (different_charges >= window_end)
+                        ]
+                        inside_window = different_charges[
+                            (different_charges >= window_start) & (different_charges < window_end)
+                        ]
                     
                     # Prefer outside window moves, but include some inside window moves
                     if len(outside_window) > 0:
@@ -203,6 +227,16 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
                             candidates = inside_window
                     
                     # Evaluate moves using fast window calculation
+                    if use_compiled_functions:
+                        # Compiled version of the loop below. It tries the same swaps in the same
+                        # order and finds the same best swap.
+                        best_improvement, best_target = fast_kappa.best_swap_target(
+                            ternary_seqs[seq_idx], from_pos, candidates, window_size,
+                            overall_asymmetry[seq_idx], float(best_improvement))
+                        if best_target >= 0:
+                            best_move = (from_pos, best_target)
+                        continue
+
                     for to_pos in candidates:
                         # Try the swap
                         ternary_seqs[seq_idx, from_pos], ternary_seqs[seq_idx, to_pos] = \
@@ -251,7 +285,7 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
         if without_improvement >= 2:
             without_improvement = 0
             # calculate current kappa
-            current_kappa = kappa(ternary_seqs, is_ternarized=True)
+            current_kappa = kappa(ternary_seqs, is_ternarized=True, flatten_each_window=True)
             # find which sequences have lower kappa than best_sequences
             for seq_idx in range(n_sequences):
                 if current_kappa[seq_idx] < best_kappas[seq_idx]:
@@ -287,7 +321,7 @@ def efficient_kappa_minimization(seq_matrices, max_iterations=1000, fixed_indice
 
     # The sequences may have improved since the best sequences were last saved,
     # so check one more time before returning.
-    current_kappa = kappa(ternary_seqs, is_ternarized=True)
+    current_kappa = kappa(ternary_seqs, is_ternarized=True, flatten_each_window=True)
     for seq_idx in range(n_sequences):
         if current_kappa[seq_idx] < best_kappas[seq_idx]:
             best_sequences[seq_idx] = ternary_seqs[seq_idx].copy()
@@ -318,6 +352,10 @@ def calc_affected_windows_fast(ternary_seq, from_pos, to_pos, window_size, overa
     float
         Sum of squared differences for affected windows only
     """
+    # The compiled version of this function returns the same value.
+    if fast_kappa.can_be_used_for(ternary_seq):
+        return fast_kappa.affected_windows_sum(ternary_seq, from_pos, to_pos, window_size, overall_asymmetry)
+
     seq_length = len(ternary_seq)
     
     # Find windows affected by the swap

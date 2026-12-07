@@ -15,7 +15,7 @@ from goose.goose_exceptions import GooseFail, GooseInputError
 _EPS = 1e-9
 _COMMON_KWARGS = {
     'strict_disorder', 'disorder_cutoff', 'cutoff', 'metapredict_version',
-    'max_consecutive_ordered', 'max_total_ordered',
+    'max_consecutive_ordered', 'max_total_ordered', 'device',
 }
 FRACTION_KWARGS = _COMMON_KWARGS | {
     'attempts', 'remaining_probabilities', 'max_aa_fractions', 'batch_size',
@@ -121,6 +121,9 @@ def validate_generation_kwargs(kwargs, allowed_kwargs):
         version = kwargs['metapredict_version']
         if isinstance(version, bool) or version not in parameters.METAPREDICT_VERSIONS:
             raise GooseInputError(f'metapredict_version must be one of {parameters.METAPREDICT_VERSIONS}.')
+    if kwargs.get('device') is not None:
+        # the device for disorder prediction has to be one that is available on this computer
+        goose_tools.check_device(kwargs['device'])
     for name in ('remaining_probabilities', 'custom_probabilities'):
         if kwargs.get(name) is not None:
             if isinstance(kwargs[name], dict):

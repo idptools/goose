@@ -7,12 +7,16 @@ This works as follows:
     3. The process is repeated for a specified number of attempts until a valid sequence is found or all attempts are exhausted.
     4. If a valid sequence is found, it is checked for disorder.
     5. If the sequence is disordered, it is returned. If not, the function tries again.
+
+If more than one variant is requested (see VariantGenerator.generate_variants), the sequences
+that are generated are checked for disorder together instead of one at a time.
 """
+import math
 import random
 from numbers import Real
 from sparrow.protein import Protein
 from goose.backend import goose_tools, parameters
-from goose.goose_exceptions import GooseFail, GooseInputError
+from goose.goose_exceptions import GooseFail, GooseInputError, GooseKappaFail
 from goose.backend_sequence_generation.sequence_generation import by_properties
 from goose.backend_variant_generation.helper_functions import (
     charge_compositions_support_kappa,
@@ -24,6 +28,20 @@ from goose.backend_variant_generation.helper_functions import (
 )
 from goose.backend_variant_generation import variant_sequence_generation as vsg
 
+# Maximum number of sequences to check for disorder in a single call when more than
+# one variant is requested. Checking many sequences in one call is much faster per
+# sequence than checking them one at a time.
+MAX_SEQUENCES_PER_DISORDER_CHECK = 32
+
+# Maximum number of original sequences to remember the disorder of.
+MAX_STORED_ORIGINAL_DISORDER = 100
+
+# Number of kappa optimizations that are allowed to fail before we stop trying to make
+# a variant, if none of the kappa optimizations for that variant have worked yet. A kappa
+# optimization that fails uses all of its iterations, which can take anywhere from a second
+# to a few minutes. If the kappa that is needed is not possible for the sequence, every
+# attempt fails this way, so this keeps us from using all of num_attempts to find that out.
+MAX_FAILED_KAPPA_OPTIMIZATIONS = 5
 
 
 class VariantGenerator:
@@ -40,7 +58,8 @@ class VariantGenerator:
                  disorder_cutoff: float = 0.5,
                  metapredict_version: int = 3,
                  hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
-                 kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR):
+                 kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR,
+                 device: str = parameters.METAPREDICT_DEFAULT_DEVICE):
         """
         Initialize the VariantGenerator with default parameters.
         
@@ -64,18 +83,57 @@ class VariantGenerator:
         kappa_tolerance : float
             Acceptable difference between achieved and target kappa.
             Default is parameters.MAXIMUM_KAPPA_ERROR
+        device : str
+            Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
+            Default is 'cpu'
         """
         self.num_attempts = num_attempts
         self.strict_disorder = strict_disorder
         self.disorder_cutoff = disorder_cutoff
         self.metapredict_version = metapredict_version
+        self.device = device
         self.hydropathy_tolerance = hydropathy_tolerance
         self.kappa_tolerance = kappa_tolerance
+        # The disorder of the original sequences that variants have been compared to.
+        # This lets us predict the disorder of an original sequence once instead of
+        # every time a variant of it is checked.
+        self._original_disorder_scores = {}
+        # set up what is used when more than one variant is requested (see generate_variants).
+        self._reset_variant_collection()
+        # set up what is used to stop trying if kappa optimization keeps failing.
+        self._reset_kappa_optimizations()
+
+    def _reset_variant_collection(self, num_variants: int = 1):
+        """
+        Helper method to set (or reset) everything that is used to keep track of
+        the variants when more than one variant is requested (see generate_variants).
+
+        Parameters
+        ----------
+        num_variants : int
+            The number of variants that are being generated.
+            Default is 1, which means sequences are checked and returned one at a time.
+        """
+        # the number of variants that were requested
+        self._num_variants = num_variants
+        # the variants found so far (a dict is used to keep them in order without duplicates)
+        self._variants = {}
+        # the sequences that are waiting to be checked for disorder for each original sequence
+        self._sequences_to_check = {}
+        # every sequence that has been made so far
+        self._seen_sequences = set()
+        # the number of sequences that were checked for disorder and the number that passed
+        self._num_checked = 0
+        self._num_passed = 0
     
     def _check_disorder_and_return(self, input_sequence: str, variant_sequences,
                                    *, original_disorder_scores=None) -> str:
         """
         Helper method to check disorder and return the first valid sequence.
+
+        If more than one variant was requested (see generate_variants), the sequences
+        are not checked right away. They are held until there are enough of them to check
+        together, and the variants are returned once enough of them have been found.
         
         Parameters
         ----------
@@ -88,10 +146,82 @@ class VariantGenerator:
             
         Returns
         -------
-        str or None
-            The first valid disordered sequence, or None if none found
+        str, list, or None
+            The first valid disordered sequence, or None if none found.
+            If more than one variant was requested, a list of the variants once
+            enough have been found, or None if more variants are still needed.
         """
-        disordered_sequence = check_variant_disorder_vectorized(
+        if self._num_variants == 1:
+            disordered_sequences = self._get_disordered_sequences(
+                input_sequence, variant_sequences, original_disorder_scores)
+            
+            if disordered_sequences is None:
+                return None
+            
+            # Make sure we return a single sequence
+            return disordered_sequences[0]
+
+        # More than one variant was requested. Hold on to the sequences until there
+        # are enough of them to check together.
+        if isinstance(variant_sequences, str):
+            variant_sequences = [variant_sequences]
+        elif isinstance(variant_sequences, dict):
+            variant_sequences = list(variant_sequences.values())
+        if original_disorder_scores is not None:
+            self._store_original_disorder_scores(input_sequence, original_disorder_scores)
+        waiting = self._sequences_to_check.get(input_sequence, [])
+        for sequence in variant_sequences:
+            sequence = str(sequence)
+            # only keep sequences that we have not seen yet.
+            if sequence not in self._seen_sequences:
+                self._seen_sequences.add(sequence)
+                waiting.append(sequence)
+        if len(waiting) > 0:
+            self._sequences_to_check[input_sequence] = waiting
+
+        # Not every sequence passes the disorder check. Use the fraction of sequences that
+        # have passed so far to wait until we have about as many sequences as we expect to
+        # need (up to the most that are checked at once). This keeps the number of separate
+        # disorder checks low.
+        num_needed = self._num_variants - len(self._variants)
+        fraction_passed = (self._num_passed + 1) / (self._num_checked + 1)
+        num_to_wait_for = min(math.ceil(num_needed / fraction_passed), MAX_SEQUENCES_PER_DISORDER_CHECK)
+        num_waiting = sum(len(seqs) for seqs in self._sequences_to_check.values())
+        if num_waiting < num_to_wait_for:
+            return None
+
+        self._check_waiting_sequences()
+        if len(self._variants) >= self._num_variants:
+            return list(self._variants)[:self._num_variants]
+        return None
+
+    def _get_disordered_sequences(self, input_sequence: str, variant_sequences,
+                                  original_disorder_scores=None):
+        """
+        Helper method to get the sequences that pass the disorder check.
+
+        The disorder of the original sequence is predicted the first time it is needed
+        (in the same call as the sequences being checked) and is reused after that.
+
+        Parameters
+        ----------
+        input_sequence : str
+            The original input sequence
+        variant_sequences : str or list
+            The variant sequence(s) to check
+        original_disorder_scores : np.ndarray or None
+            Precomputed reference for relaxed disorder filtering, if available.
+
+        Returns
+        -------
+        list or None
+            The sequences that are disordered, or None if none are.
+        """
+        if original_disorder_scores is None:
+            original_disorder_scores = self._original_disorder_scores.get(
+                (input_sequence, self.disorder_cutoff, self.metapredict_version, self.device))
+
+        disordered_sequences, original_disorder_scores = check_variant_disorder_vectorized(
             original_sequence=input_sequence,
             sequences=variant_sequences,
             strict_disorder=self.strict_disorder,
@@ -99,16 +229,136 @@ class VariantGenerator:
             metapredict_version=self.metapredict_version,
             return_best_sequence=False,
             original_disorder_scores=original_disorder_scores,
+            return_original_disorder_scores=True,
+            device=self.device,
         )
-        
-        if disordered_sequence is None:
-            return None
-        
-        # Make sure we return a single sequence
-        if isinstance(disordered_sequence, list):
-            disordered_sequence = disordered_sequence[0]
-        
-        return disordered_sequence
+        if original_disorder_scores is not None:
+            self._store_original_disorder_scores(input_sequence, original_disorder_scores)
+
+        return disordered_sequences
+
+    def _store_original_disorder_scores(self, input_sequence: str, original_disorder_scores):
+        """
+        Helper method to remember the disorder of an original sequence so that it
+        does not need to be predicted again.
+        """
+        # don't let the number of stored sequences grow without limit.
+        if len(self._original_disorder_scores) >= MAX_STORED_ORIGINAL_DISORDER:
+            self._original_disorder_scores = {}
+        # The device is part of the key because the scores of two devices can differ in the last digit.
+        self._original_disorder_scores[
+            (input_sequence, self.disorder_cutoff, self.metapredict_version, self.device)] = original_disorder_scores
+
+    def _check_waiting_sequences(self):
+        """
+        Helper method to check the sequences that are waiting to be checked for disorder.
+        Sequences that pass are added to the variants. This stops as soon as enough
+        variants have been found, so sequences are not checked if they are not needed.
+        """
+        for input_sequence in list(self._sequences_to_check):
+            waiting = self._sequences_to_check.pop(input_sequence)
+            while len(waiting) > 0 and len(self._variants) < self._num_variants:
+                # Check twice as many sequences as we still need (if that many are waiting)
+                # because not every sequence passes, and checking a few more sequences
+                # in the same call costs much less than making another call.
+                num_to_check = max(2 * (self._num_variants - len(self._variants)), 4)
+                num_to_check = min(num_to_check, MAX_SEQUENCES_PER_DISORDER_CHECK)
+                disordered_sequences = self._get_disordered_sequences(input_sequence, waiting[:num_to_check])
+                self._num_checked += len(waiting[:num_to_check])
+                waiting = waiting[num_to_check:]
+                if disordered_sequences is not None:
+                    self._num_passed += len(disordered_sequences)
+                    for sequence in disordered_sequences:
+                        self._variants[sequence] = True
+
+    def _reset_kappa_optimizations(self):
+        """
+        Helper method to start keeping track of the kappa optimizations for a new variant
+        (or for a new set of variants if more than one was requested, see generate_variants).
+        """
+        # the number of kappa optimizations that failed before any of them worked
+        self._num_failed_kappa_optimizations = 0
+        # True once a sequence with the kappa that the variant needs to have has been made
+        self._kappa_optimization_worked = False
+        # True if we stopped trying to make the variant because kappa optimization kept failing
+        self.kappa_optimization_failed = False
+
+    def _count_failed_kappa_optimization(self) -> bool:
+        """
+        Helper method to keep track of the kappa optimizations that did not reach the
+        kappa that a variant needs to have, and to decide if we should stop trying.
+
+        If the first MAX_FAILED_KAPPA_OPTIMIZATIONS kappa optimizations all fail, the kappa
+        is probably not possible for the sequence, so we stop instead of using all of
+        num_attempts (see MAX_FAILED_KAPPA_OPTIMIZATIONS). If a sequence with the kappa
+        that is needed has already been made, the kappa is possible and we keep trying.
+
+        Returns
+        -------
+        bool
+            True if we should stop trying to make the variant. If so,
+            kappa_optimization_failed is also set to True.
+        """
+        if self._kappa_optimization_worked:
+            return False
+        self._num_failed_kappa_optimizations += 1
+        if self._num_failed_kappa_optimizations >= MAX_FAILED_KAPPA_OPTIMIZATIONS:
+            self.kappa_optimization_failed = True
+        return self.kappa_optimization_failed
+
+    def generate_variants(self, variant_method: str, num_variants: int, **method_kwargs) -> list:
+        """
+        Generate more than one variant of a sequence using any of the variant methods.
+
+        This is much faster than calling the method once for every variant because
+        the disorder of the input sequence is only predicted once and the sequences
+        that are made are checked for disorder together instead of one at a time.
+
+        Parameters
+        ----------
+        variant_method : str
+            Name of the method to use to make the variants.
+            For example, 'constant_properties_and_class'.
+        num_variants : int
+            Number of variants to generate. The method is used (with num_attempts
+            attempts each time) until there are enough variants or until all of
+            the attempts do not find any new variants.
+        **method_kwargs : dict
+            The arguments for the method, including input_sequence.
+
+        Returns
+        -------
+        list
+            List of variant sequences without duplicates. The input sequence is never
+            one of the variants. If num_variants variants could not be generated, the
+            list has the variants that were generated (it is empty if none were).
+        """
+        method = getattr(self, variant_method)
+        self._reset_variant_collection(num_variants)
+        # the kappa optimizations are kept track of for all of the variants together.
+        self._reset_kappa_optimizations()
+        # the input sequence is never returned as one of the variants.
+        self._seen_sequences.add(method_kwargs.get('input_sequence'))
+        try:
+            while len(self._variants) < num_variants:
+                num_variants_found = len(self._variants)
+                variant = method(**method_kwargs)
+                # some methods can return a single sequence without checking it for disorder.
+                if isinstance(variant, str) and variant not in self._seen_sequences:
+                    self._seen_sequences.add(variant)
+                    self._variants[variant] = True
+                # The method returns as soon as enough variants are found. If it ran out of
+                # attempts first, there can still be sequences that are waiting to be checked.
+                self._check_waiting_sequences()
+                # stop if all of the attempts did not find any new variants.
+                if len(self._variants) == num_variants_found:
+                    break
+            variants = list(self._variants)[:num_variants]
+        finally:
+            # go back to making one variant at a time.
+            self._reset_variant_collection()
+
+        return variants
 
     
     def shuffle_specific_regions(self,
@@ -546,7 +796,8 @@ class VariantGenerator:
                 metapredict_version=self.metapredict_version,
                 return_all_sequences=True,
                 check_sequence_disorder=False,
-                batch_size=200
+                batch_size=200,
+                device=self.device
             )
             if seq is None:
                 continue
@@ -614,10 +865,12 @@ class VariantGenerator:
         """
         
         for _ in range(self.num_attempts):
+            # if more than one variant was requested, use all of the sequences that get made.
             variant_sequence = vsg.constant_properties_and_class_sequence(
                 input_sequence,
                 kappa_tolerance=self.kappa_tolerance,
-                hydropathy_tolerance=self.hydropathy_tolerance
+                hydropathy_tolerance=self.hydropathy_tolerance,
+                return_all_sequences=self._num_variants > 1
             )
             if variant_sequence is None:
                 continue
@@ -642,10 +895,47 @@ class VariantGenerator:
         str
             A generated variant sequence that meets the disorder criteria.
         """
+        # sequences that have already been checked for disorder
+        checked_sequences = set()
+
+        # First try making many sequences at once where every residue is changed to a different
+        # residue in its class, and check them for disorder together. This is much faster than
+        # making and checking one sequence at a time. Only a few sequences are checked at first
+        # because most of the time at least one of them is disordered. Up to num_attempts
+        # sequences are checked this way for each variant that is needed.
+        num_to_check = 4
+        max_to_check = self.num_attempts * (self._num_variants - len(self._variants))
+        while len(checked_sequences) < max_to_check:
+            # if more than one variant was requested, make enough sequences for the ones we still need.
+            num_needed = self._num_variants - len(self._variants)
+            variant_sequences = vsg.constant_properties_and_class_by_order_sequences(
+                input_sequence,
+                num_sequences=max(num_to_check, 2 * num_needed),
+                hydropathy_tolerance=self.hydropathy_tolerance
+            )
+            variant_sequences = [seq for seq in variant_sequences if seq not in checked_sequences]
+            # if there are no new sequences, use the approach below instead.
+            if len(variant_sequences) == 0:
+                break
+            checked_sequences.update(variant_sequences)
+
+            disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequences)
+            if disordered_sequence is not None:
+                return disordered_sequence
+            # check more sequences at once if none of the first ones were disordered.
+            num_to_check = min(4 * num_to_check, MAX_SEQUENCES_PER_DISORDER_CHECK)
+
+        # If that did not work, make one sequence at a time (up to num_attempts times). This
+        # approach can keep some of the original residues, which is needed when the hydropathy
+        # can not be matched if every residue is changed.
         for _ in range(self.num_attempts):
-            variant_sequence = vsg.constant_properties_and_class_by_order_sequence(input_sequence)
-            if variant_sequence is None:
+            variant_sequence = vsg.constant_properties_and_class_by_order_sequence(
+                input_sequence,
+                hydropathy_tolerance=self.hydropathy_tolerance
+            )
+            if variant_sequence is None or variant_sequence in checked_sequences:
                 continue
+            checked_sequences.add(variant_sequence)
             
             disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequence)
             if disordered_sequence is not None:
@@ -718,15 +1008,27 @@ class VariantGenerator:
         str
             A generated variant sequence that meets the disorder criteria.
         """
+        # if one variant was requested, start keeping track of the kappa optimizations again.
+        if self._num_variants == 1:
+            self._reset_kappa_optimizations()
+
         for _ in range(self.num_attempts):
-            variant_sequence = vsg.change_fcr_minimize_class_changes_sequence(
-                input_sequence,
-                target_FCR=target_FCR,
-                hydropathy_tolerance=self.hydropathy_tolerance,
-                kappa_tolerance=self.kappa_tolerance
-            )
+            try:
+                variant_sequence = vsg.change_fcr_minimize_class_changes_sequence(
+                    input_sequence,
+                    target_FCR=target_FCR,
+                    hydropathy_tolerance=self.hydropathy_tolerance,
+                    kappa_tolerance=self.kappa_tolerance,
+                    raise_if_kappa_fails=True
+                )
+            except GooseKappaFail:
+                # stop trying if kappa optimization keeps failing.
+                if self._count_failed_kappa_optimization():
+                    return None
+                continue
             if variant_sequence is None:
                 continue
+            self._kappa_optimization_worked = True
             
             disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequence)
             if disordered_sequence is not None:
@@ -826,6 +1128,7 @@ class VariantGenerator:
             if not self.strict_disorder and reference_disorder is None:
                 reference_disorder = predict_variant_disorder_threshold(
                     input_sequence, self.disorder_cutoff, self.metapredict_version,
+                    device=self.device,
                 )
             disordered_sequence = self._check_disorder_and_return(
                 input_sequence, variant_sequence, original_disorder_scores=reference_disorder,
@@ -855,30 +1158,54 @@ class VariantGenerator:
         """
         # make a copy of the input sequence so we can go back to it if we need to
         original_sequence = input_sequence
+        # number of times the disorder check failed
+        num_failed_checks = 0
+        # if one variant was requested, start keeping track of the kappa optimizations again.
+        if self._num_variants == 1:
+            self._reset_kappa_optimizations()
         # iterate.
-        for cur_iter in range(self.num_attempts):
-            variant_sequence = vsg.change_kappa_sequence(
-                input_sequence,
-                target_kappa=target_kappa,
-                kappa_tolerance=self.kappa_tolerance
-            )
+        for _ in range(self.num_attempts):
+            # if more than one variant was requested, use all of the sequences that get made.
+            try:
+                variant_sequence = vsg.change_kappa_sequence(
+                    input_sequence,
+                    target_kappa=target_kappa,
+                    kappa_tolerance=self.kappa_tolerance,
+                    return_all_sequences=self._num_variants > 1,
+                    raise_if_kappa_fails=True
+                )
+            except GooseKappaFail:
+                # stop trying if kappa optimization keeps failing.
+                if self._count_failed_kappa_optimization():
+                    return None
+                continue
             if variant_sequence is None:
                 continue
+            self._kappa_optimization_worked = True
             
-            disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequence)
+            num_passed = self._num_passed
+            # the variant is always compared to the original sequence, even if it
+            # was made from a shuffled version of the original sequence (see below).
+            disordered_sequence = self._check_disorder_and_return(original_sequence, variant_sequence)
             if disordered_sequence is not None:
                 return disordered_sequence
+            elif len(self._sequences_to_check) > 0 or self._num_passed > num_passed:
+                # More than one variant was requested (see generate_variants) and the sequence
+                # is waiting to be checked for disorder, or sequences were just checked and
+                # some of them passed. Either way, we don't need to change the input sequence.
+                continue
             else:
                 # some times sequences get hung on not being disordered enough and the function gets kappa
                 # before it changes the sequence significantly. This can get around that. 
-                # only shuffle if cur_iter % 2 == 0
-                if cur_iter % 2 == 0:
+                # only shuffle every other time the disorder check fails
+                if num_failed_checks % 2 == 0:
                     input_sequence = list(input_sequence)
                     random.shuffle(input_sequence)
                     input_sequence = ''.join(input_sequence)
                 else:
                     # go back to the original sequence
                     input_sequence = original_sequence
+                num_failed_checks += 1
         
         return None
 
@@ -914,18 +1241,30 @@ class VariantGenerator:
         str
             A generated variant sequence that meets the disorder criteria.
         """
+        # if one variant was requested, start keeping track of the kappa optimizations again.
+        if self._num_variants == 1:
+            self._reset_kappa_optimizations()
+
         for _ in range(self.num_attempts):
-            variant_sequence = vsg.change_properties_minimize_differences_sequence(
-                input_sequence,
-                target_hydropathy=target_hydropathy,
-                target_kappa=target_kappa,
-                target_FCR=target_FCR,
-                target_NCPR=target_NCPR,
-                hydropathy_tolerance=self.hydropathy_tolerance,
-                kappa_tolerance=self.kappa_tolerance
-            )
+            try:
+                variant_sequence = vsg.change_properties_minimize_differences_sequence(
+                    input_sequence,
+                    target_hydropathy=target_hydropathy,
+                    target_kappa=target_kappa,
+                    target_FCR=target_FCR,
+                    target_NCPR=target_NCPR,
+                    hydropathy_tolerance=self.hydropathy_tolerance,
+                    kappa_tolerance=self.kappa_tolerance,
+                    raise_if_kappa_fails=True
+                )
+            except GooseKappaFail:
+                # stop trying if kappa optimization keeps failing.
+                if self._count_failed_kappa_optimization():
+                    return None
+                continue
             if variant_sequence is None:
                 continue
+            self._kappa_optimization_worked = True
             
             disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequence)
             if disordered_sequence is not None:
@@ -961,18 +1300,32 @@ class VariantGenerator:
         str
             A generated variant sequence that meets the disorder criteria.
         """
+        # if one variant was requested, start keeping track of the kappa optimizations again.
+        if self._num_variants == 1:
+            self._reset_kappa_optimizations()
+
         for _ in range(self.num_attempts):
-            variant_sequence = vsg.change_any_properties_sequence(
-                input_sequence,
-                target_FCR=target_FCR,
-                target_NCPR=target_NCPR,
-                target_kappa=target_kappa,
-                target_hydropathy=target_hydropathy,
-                hydropathy_tolerance=self.hydropathy_tolerance,
-                kappa_tolerance=self.kappa_tolerance
-            )
+            try:
+                variant_sequence = vsg.change_any_properties_sequence(
+                    input_sequence,
+                    target_FCR=target_FCR,
+                    target_NCPR=target_NCPR,
+                    target_kappa=target_kappa,
+                    target_hydropathy=target_hydropathy,
+                    hydropathy_tolerance=self.hydropathy_tolerance,
+                    kappa_tolerance=self.kappa_tolerance,
+                    # if more than one variant was requested, use all of the sequences that get made.
+                    return_all_sequences=self._num_variants > 1,
+                    raise_if_kappa_fails=True
+                )
+            except GooseKappaFail:
+                # stop trying if kappa optimization keeps failing.
+                if self._count_failed_kappa_optimization():
+                    return None
+                continue
             if variant_sequence is None:
                 continue
+            self._kappa_optimization_worked = True
             
             disordered_sequence = self._check_disorder_and_return(input_sequence, variant_sequence)
             if disordered_sequence is not None:

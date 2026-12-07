@@ -13,6 +13,7 @@ from typing import List, Union
 import numpy as np
 from sparrow.protein import Protein
 from goose.backend import parameters
+from goose.backend import random_choice
 from goose.backend_property_calculation.calculate_properties_batch import calculate_hydropathy_batch, sequences_to_matrices, matrices_to_sequences
 from goose.backend_property_calculation.calculate_properties_single_sequence import sequence_to_array, array_to_sequence, calculate_hydropathy_single_sequence
 from goose.data.defined_aa_classes import aa_class_indices
@@ -212,8 +213,9 @@ def optimize_hydropathy(
                     all_seq_indices = np.repeat(sequences_with_mutable, num_to_modify_per_seq)
                     all_need_increase = np.repeat(need_increase_mask, num_to_modify_per_seq)
                     
-                    # Efficiently choose positions to modify
-                    positions_to_modify_list = [np.random.choice(mutable_positions_cache[seq_idx], size=num, replace=False) 
+                    # Efficiently choose positions to modify. The functions in random_choice that are used
+                    # in this function choose the same values as np.random.choice, but are faster.
+                    positions_to_modify_list = [random_choice.choose_without_replacement(mutable_positions_cache[seq_idx], num)
                                                 for seq_idx, num in zip(sequences_with_mutable, num_to_modify_per_seq)]
                     all_positions = np.concatenate(positions_to_modify_list)
 
@@ -236,7 +238,7 @@ def optimize_hydropathy(
                             if len(increase_opts) > 0:
                                 aa_specific_mask = (increase_aas == aa)
                                 n_increase = np.sum(aa_specific_mask)
-                                replacements = np.random.choice(increase_opts, size=n_increase)
+                                replacements = random_choice.choose_with_replacement(increase_opts, n_increase)
                                 all_replacements[increase_indices[aa_specific_mask]] = replacements
 
                     # Process decreases
@@ -248,7 +250,7 @@ def optimize_hydropathy(
                             if len(decrease_opts) > 0:
                                 aa_specific_mask = (decrease_aas == aa)
                                 n_decrease = np.sum(aa_specific_mask)
-                                replacements = np.random.choice(decrease_opts, size=n_decrease)
+                                replacements = random_choice.choose_with_replacement(decrease_opts, n_decrease)
                                 all_replacements[decrease_indices[aa_specific_mask]] = replacements
                     
                     # Apply only valid replacements
@@ -424,7 +426,8 @@ def optimize_hydropathy_within_class(
                 
             # Select positions to modify
             num_to_modify = min(batch_size, len(effective_positions))
-            positions_to_modify = np.random.choice(effective_positions, size=num_to_modify, replace=False)
+            # same as np.random.choice(effective_positions, size=num_to_modify, replace=False), but faster
+            positions_to_modify = random_choice.choose_without_replacement(effective_positions, num_to_modify)
             # Make modifications
             for pos in positions_to_modify:
                 current_aa = seq_matrices[seq_idx, pos]
@@ -432,7 +435,7 @@ def optimize_hydropathy_within_class(
                 
                 candidates = increase_opts if need_increase else decrease_opts
                 
-                seq_matrices[seq_idx, pos] = np.random.choice(candidates)
+                seq_matrices[seq_idx, pos] = random_choice.choose_one(candidates)
             sequences_to_recalc.append(seq_idx)
         
         # Stop if no active sequence has a legal move toward the target.
@@ -578,7 +581,8 @@ def optimize_hydropathy_minimal_changes(input_sequence, target_hydropathy, max_i
         
         # Randomly select one of the optimal substitutions
         if optimal_substitutions:
-            selected_substitution = np.random.choice(len(optimal_substitutions))
+            # same as np.random.choice(len(optimal_substitutions)), but faster
+            selected_substitution = random_choice.choose_one_position(len(optimal_substitutions))
             pos, old_aa, new_aa, improvement = optimal_substitutions[selected_substitution]
             return (pos, old_aa, new_aa, improvement, len(optimal_substitutions))
         
@@ -675,7 +679,8 @@ def optimize_hydropathy_within_class_avoid_original_residues(
             return ''.join(array_to_sequence(variant_seq))
         
         # Randomly select a position to change
-        pos_to_change = np.random.choice(changeable_positions)
+        # same as np.random.choice(changeable_positions), but faster
+        pos_to_change = random_choice.choose_one(changeable_positions)
         
         # Find the best replacement amino acid. The error to beat is the error of the
         # current sequence, so a residue is only replaced if that gets us closer to the target.

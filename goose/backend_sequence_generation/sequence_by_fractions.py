@@ -6,6 +6,7 @@ This allows for direct control of the amino acid composition in generated sequen
 import numpy as np
 from typing import Dict, List, Optional
 from dataclasses import dataclass, field
+from goose.backend import random_choice
 from goose.data import aa_list_probabilities as aa_probs
 
 # Constants
@@ -310,10 +311,18 @@ class FractionBasedSequenceGenerator:
                 unspecified, unspec_probs = params.get_unspecified_probabilities()
                 
                 if unspecified:
+                    # np.random.choice checks the probabilities and adds them up again for every
+                    # position. The cumulative probabilities are the same for every position, so
+                    # they are calculated once here and each position only draws its random number
+                    # (see random_choice). The amino acids that are chosen are the same.
+                    cumulative_probs = random_choice.cumulative_probabilities(len(unspecified), unspec_probs)
                     # Probabilistically allocate remaining positions
                     for _ in range(remaining_positions):
                         # Choose amino acid based on probabilities
-                        chosen_idx = np.random.choice(len(unspecified), p=unspec_probs)
+                        if cumulative_probs is not None:
+                            chosen_idx = random_choice.choose_one_position_with_cumulative(cumulative_probs)
+                        else:
+                            chosen_idx = np.random.choice(len(unspecified), p=unspec_probs)
                         chosen_aa = unspecified[chosen_idx]
                         unspecified_aa_counts[chosen_aa] = unspecified_aa_counts.get(chosen_aa, 0) + 1
                 else:

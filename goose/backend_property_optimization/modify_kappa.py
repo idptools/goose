@@ -1,5 +1,62 @@
 import numpy as np
 
+from goose.backend import fast_kappa
+
+# np.random.choice as it is when this module is imported. This is used to check if
+# np.random.choice has been replaced by something else (see choose_random_value).
+NUMPY_RANDOM_CHOICE = np.random.choice
+
+# Passed to the compiled functions in fast_kappa when no positions are fixed (they do not
+# look at it in that case).
+NO_FIXED_POSITIONS = np.zeros(0, dtype=bool)
+
+
+def get_fixed_positions(fixed_indices, seq_length):
+    '''
+    Get the fixed positions as an array of True and False for the compiled functions in fast_kappa.
+
+    Parameters
+    ----------
+    fixed_indices : list or np.ndarray or None
+        Indices to keep constant during optimization. If None, all positions can be modified.
+    seq_length : int
+        Length of the sequences
+
+    Returns
+    -------
+    tuple
+        (array that is True at the fixed positions, True if fixed_indices is not None)
+    '''
+    if fixed_indices is None:
+        return NO_FIXED_POSITIONS, False
+    is_fixed = np.zeros(seq_length, dtype=bool)
+    is_fixed[np.array(fixed_indices)] = True
+    return is_fixed, True
+
+
+def choose_random_value(values):
+    '''
+    Choose a single random value from a 1D numpy array.
+
+    np.random.choice is slow when only one value is chosen. Choosing a random index
+    with np.random.randint returns exactly the same value and uses the random number
+    generator in exactly the same way, but is about 3 times faster. If np.random.choice
+    has been replaced with a different function (for example, in a test), that function
+    is used instead so that it still controls which value is chosen.
+
+    Parameters
+    ----------
+    values : np.ndarray
+        1D array of values to choose from. Can not be empty.
+
+    Returns
+    -------
+    The value that was chosen (the same type that np.random.choice returns).
+    '''
+    if np.random.choice is NUMPY_RANDOM_CHOICE:
+        return values[np.random.randint(0, len(values))]
+    return np.random.choice(values)
+
 
 def calculate_linear_ncpr(ternarized_seqs, window_size):
     '''
@@ -21,6 +78,17 @@ def calculate_linear_ncpr(ternarized_seqs, window_size):
     # Convert to numpy array
     seqs_array = np.array(ternarized_seqs, dtype=float)
     n_sequences, seq_length = seqs_array.shape
+
+    # The compiled version of the calculation below returns the same values.
+    if fast_kappa.USE_NUMBA:
+        # the sequences are padded with window_size // 2 residues on both ends (see below)
+        n_windows = seq_length + 2 * (window_size // 2) - window_size + 1
+        linear_ncpr = np.empty((n_sequences, n_windows))
+        fast_kappa.linear_ncpr(seqs_array, window_size, linear_ncpr)
+        # keep the memory layout the same as the input sequences (see the end of this function)
+        if seqs_array.flags.fnc:
+            linear_ncpr = np.asfortranarray(linear_ncpr)
+        return linear_ncpr
     
     # Pad sequences to handle edge effects. Each end of the sequence is padded 
     # with the value at that end of the sequence (same as np.pad with mode='edge',
@@ -74,6 +142,11 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
     n_sequences, seq_length = seqs_array.shape
     window_size = 5
     half_window = window_size // 2
+
+    # The version of this function that uses compiled code makes the same change to the
+    # sequences and uses the random number generator in the same way.
+    if fast_kappa.can_be_used_for(seqs_array):
+        return _decrease_kappa_with_numba(seqs_array, fixed_indices)
     
     # Handle fixed indices
     if fixed_indices is not None:
@@ -121,7 +194,7 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
         if len(first_window_charged_positions) == 0:
             continue
         
-        random_first_pos = np.random.choice(first_window_charged_positions)
+        random_first_pos = choose_random_value(first_window_charged_positions)
         
         # Find a random position in the last window, filtered by modifiable indices
         last_window_start = max(0, random_last_index - half_window)
@@ -133,7 +206,7 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
         if len(last_window_positions) == 0:
             continue
 
-        random_last_position = np.random.choice(last_window_positions)
+        random_last_position = choose_random_value(last_window_positions)
         
         # Move the charge
         if random_first_pos != random_last_position:
@@ -142,6 +215,92 @@ def decrease_kappa(ternarized_sequences, fixed_indices=None):
             modified_sequences[seq_idx, random_last_position] = charge_value
             modified_sequences[seq_idx, random_first_pos] = displaced_value
             
+    # Convert back to list of arrays
+    return [modified_sequences[i] for i in range(len(modified_sequences))]
+
+
+def _decrease_kappa_with_numba(seqs_array, fixed_indices):
+    '''
+    Version of decrease_kappa that finds the positions in the two windows with compiled
+    code (fast_kappa). It makes exactly the same change to the sequences as the numpy code
+    in decrease_kappa and uses the random number generator in exactly the same way.
+
+    Parameters
+    ----------
+    seqs_array : np.ndarray
+        2D array where each row is a ternarized sequence
+    fixed_indices : list or np.ndarray, optional
+        Indices to keep constant during optimization. If None, all positions can be modified.
+
+    Returns
+    -------
+    list of np.ndarray
+        Modified ternarized sequences with charges moved to decrease kappa.
+    '''
+    n_sequences, seq_length = seqs_array.shape
+    window_size = 5
+    half_window = window_size // 2
+    is_fixed, any_fixed = get_fixed_positions(fixed_indices, seq_length)
+    # array that the compiled functions write the positions to that they find in a window
+    window_positions = np.empty(2 * half_window + 1, dtype=np.int64)
+
+    # Calculate the linear NCPR for each sequence
+    linear_ncpr = calculate_linear_ncpr(seqs_array, window_size=window_size)
+
+    # Create a copy of the sequences to modify
+    modified_sequences = seqs_array.copy()
+
+    sorted_indices = np.argsort(linear_ncpr, axis=1)
+    num_to_choose = max(1, seq_length // 10)
+
+    # For each sequence, choose a random index from the first 10% of sorted indices and then a
+    # random index from the last 10% of sorted indices. For a single sequence the two random
+    # numbers are drawn one at a time, which uses the random number generator in the same way
+    # as drawing an array with one number, but is faster.
+    if n_sequences == 1:
+        first_indices_cols = [np.random.randint(0, num_to_choose)]
+        last_indices_cols = [np.random.randint(0, num_to_choose)]
+    else:
+        first_indices_cols = np.random.randint(0, num_to_choose, size=n_sequences)
+        last_indices_cols = np.random.randint(0, num_to_choose, size=n_sequences)
+
+    # Process each sequence individually for the charge moving logic
+    for seq_idx in range(n_sequences):
+        seq = seqs_array[seq_idx]
+        random_first_index = int(sorted_indices[seq_idx, first_indices_cols[seq_idx]])
+        random_last_index = int(sorted_indices[seq_idx, -last_indices_cols[seq_idx] - 1])
+
+        # Find the charged positions in the first window, filtered by modifiable indices
+        num_charged = fast_kappa.charged_positions(
+            seq, max(0, random_first_index - half_window), min(seq_length, random_first_index + half_window + 1),
+            is_fixed, any_fixed, window_positions)
+
+        if num_charged == 0:
+            continue
+
+        random_first_pos = choose_random_value(window_positions[:num_charged])
+
+        # Find a random position in the last window, filtered by modifiable indices
+        last_window_start = max(0, random_last_index - half_window)
+        last_window_end = min(seq_length, random_last_index + half_window + 1)
+        if any_fixed:
+            num_not_fixed = fast_kappa.positions_not_fixed(last_window_start, last_window_end, is_fixed, window_positions)
+            last_window_positions = window_positions[:num_not_fixed]
+        else:
+            last_window_positions = np.arange(last_window_start, last_window_end)
+
+        if len(last_window_positions) == 0:
+            continue
+
+        random_last_position = choose_random_value(last_window_positions)
+
+        # Move the charge
+        if random_first_pos != random_last_position:
+            displaced_value = modified_sequences[seq_idx, random_last_position]
+            charge_value = modified_sequences[seq_idx, random_first_pos]
+            modified_sequences[seq_idx, random_last_position] = charge_value
+            modified_sequences[seq_idx, random_first_pos] = displaced_value
+
     # Convert back to list of arrays
     return [modified_sequences[i] for i in range(len(modified_sequences))]
 
@@ -293,14 +452,14 @@ def increase_kappa(ternarized_sequences, window_size=5, fixed_indices=None):
                     neg_target_region = neutral_positions[:max(1, len(neutral_positions)//2)]
 
                 if len(pos_target_region) > 0:
-                    pos_dest = np.random.choice(pos_target_region)
+                    pos_dest = choose_random_value(pos_target_region)
                     if furthest_pos != pos_dest:
                         modified_sequences[seq_idx, pos_dest], modified_sequences[seq_idx, furthest_pos] = \
                             modified_sequences[seq_idx, furthest_pos], modified_sequences[seq_idx, pos_dest]
                         neg_target_region = neg_target_region[neg_target_region != pos_dest]
                 
                 if len(neg_target_region) > 0:
-                    neg_dest = np.random.choice(neg_target_region)
+                    neg_dest = choose_random_value(neg_target_region)
                     if furthest_neg != neg_dest:
                         modified_sequences[seq_idx, neg_dest], modified_sequences[seq_idx, furthest_neg] = \
                             modified_sequences[seq_idx, furthest_neg], modified_sequences[seq_idx, neg_dest]
@@ -308,12 +467,182 @@ def increase_kappa(ternarized_sequences, window_size=5, fixed_indices=None):
     # Convert back to list of arrays
     return [modified_sequences[i] for i in range(len(modified_sequences))]
 
+def increase_kappa_aggressive_single_sequence(ternarized_sequence, fixed_indices=None):
+    """
+    Version of increase_kappa_aggressive for a single sequence. This makes exactly the
+    same change to the sequence as increase_kappa_aggressive and uses the random number
+    generator in exactly the same way, so both functions return the same sequence.
+    For a single sequence this function is about 3 times faster because it works with
+    the positions of the charged residues directly instead of making masks for a
+    matrix of sequences.
+
+    Parameters
+    ----------
+    ternarized_sequence : np.ndarray
+        A single ternarized sequence as a 1D numpy array.
+    fixed_indices : list or np.ndarray, optional
+        Indices to keep constant during optimization. If None, all positions can be modified.
+
+    Returns
+    -------
+    np.ndarray
+        The modified sequence with an increased kappa value. The sequence that was
+        passed in is not changed.
+    """
+    # The version of this function that uses compiled code makes the same change to the
+    # sequence and uses the random number generator in the same way.
+    if fast_kappa.can_be_used_for(ternarized_sequence):
+        return _increase_kappa_aggressive_single_sequence_with_numba(ternarized_sequence, fixed_indices)
+
+    seq_length = len(ternarized_sequence)
+
+    # Create the modified sequence as a copy
+    modified_sequence = ternarized_sequence.copy()
+
+    # Positions of the charged residues
+    positive_positions = np.flatnonzero(ternarized_sequence == 1)
+    negative_positions = np.flatnonzero(ternarized_sequence == -1)
+
+    # Handle fixed indices
+    if fixed_indices is not None:
+        fixed_indices = np.array(fixed_indices)
+        # Create a mask for positions that can be modified
+        modifiable_mask = np.ones(seq_length, dtype=bool)
+        modifiable_mask[fixed_indices] = False
+        # Only consider charges at modifiable positions
+        positive_positions = positive_positions[modifiable_mask[positive_positions]]
+        negative_positions = negative_positions[modifiable_mask[negative_positions]]
+
+    # The sequence needs to have at least one of each charge
+    if len(positive_positions) == 0 or len(negative_positions) == 0:
+        return modified_sequence
+
+    # Calculate center of mass for positive charges
+    pos_center = np.sum(positive_positions) / (len(positive_positions) + 1e-9)
+
+    # Determine target direction
+    pos_target_is_right = pos_center > (seq_length - 1) / 2
+
+    # Find source charges. The positive charge that is furthest from the side that the
+    # positive charges are moved to is the one that is moved. The negative charge that
+    # is moved is the one furthest from the other side.
+    if pos_target_is_right:
+        pos_source = positive_positions[0]
+        neg_source = negative_positions[-1]
+    else:
+        pos_source = positive_positions[-1]
+        neg_source = negative_positions[0]
+
+    half_len = seq_length // 2
+
+    # Positive swap. The available positions are in the half of the sequence that the positive
+    # charges are moved to, are further in that direction than the source charge, and
+    # do not already have a positive charge.
+    if pos_target_is_right:
+        first_target = max(half_len, pos_source + 1)
+        available = np.flatnonzero(ternarized_sequence[first_target:] != 1) + first_target
+    else:
+        available = np.flatnonzero(ternarized_sequence[:min(half_len, pos_source)] != 1)
+    # Filter available positions to only include modifiable positions
+    if fixed_indices is not None:
+        available = available[modifiable_mask[available]]
+    if len(available) > 0:
+        target_pos = choose_random_value(available)
+        modified_sequence[target_pos], modified_sequence[pos_source] = \
+            modified_sequence[pos_source], modified_sequence[target_pos]
+
+    # Negative swap (operates on the result of the positive swap). The negative charges
+    # are moved to the opposite side of the sequence from the positive charges.
+    if not pos_target_is_right: # Negative target is right
+        first_target = max(half_len, neg_source + 1)
+        available = np.flatnonzero(modified_sequence[first_target:] != -1) + first_target
+    else: # Negative target is left
+        available = np.flatnonzero(modified_sequence[:min(half_len, neg_source)] != -1)
+    # Filter available positions to only include modifiable positions
+    if fixed_indices is not None:
+        available = available[modifiable_mask[available]]
+    if len(available) > 0:
+        target_pos = choose_random_value(available)
+        modified_sequence[target_pos], modified_sequence[neg_source] = \
+            modified_sequence[neg_source], modified_sequence[target_pos]
+
+    return modified_sequence
+
+
+def _increase_kappa_aggressive_single_sequence_with_numba(ternarized_sequence, fixed_indices):
+    '''
+    Version of increase_kappa_aggressive_single_sequence that finds the charges to move and
+    the positions that they can be moved to with compiled code (fast_kappa). It makes exactly
+    the same change to the sequence as the numpy code in increase_kappa_aggressive_single_sequence
+    and uses the random number generator in exactly the same way.
+
+    Parameters
+    ----------
+    ternarized_sequence : np.ndarray
+        A single ternarized sequence as a 1D numpy array.
+    fixed_indices : list or np.ndarray, optional
+        Indices to keep constant during optimization. If None, all positions can be modified.
+
+    Returns
+    -------
+    np.ndarray
+        The modified sequence with an increased kappa value. The sequence that was
+        passed in is not changed.
+    '''
+    seq_length = len(ternarized_sequence)
+
+    # Create the modified sequence as a copy
+    modified_sequence = ternarized_sequence.copy()
+    is_fixed, any_fixed = get_fixed_positions(fixed_indices, seq_length)
+
+    # The sequence needs to have at least one of each charge
+    has_both_charges, pos_source, neg_source, pos_target_is_right = fast_kappa.charges_to_move(
+        ternarized_sequence, is_fixed, any_fixed)
+    if not has_both_charges:
+        return modified_sequence
+
+    half_len = seq_length // 2
+    # array that the compiled function writes the positions to that a charge can be moved to
+    available_positions = np.empty(seq_length, dtype=np.int64)
+
+    # Positive swap. The available positions are in the half of the sequence that the positive
+    # charges are moved to, are further in that direction than the source charge, and
+    # do not already have a positive charge.
+    if pos_target_is_right:
+        num_available = fast_kappa.positions_without_value(
+            ternarized_sequence, max(half_len, pos_source + 1), seq_length, 1, is_fixed, any_fixed, available_positions)
+    else:
+        num_available = fast_kappa.positions_without_value(
+            ternarized_sequence, 0, min(half_len, pos_source), 1, is_fixed, any_fixed, available_positions)
+    if num_available > 0:
+        target_pos = choose_random_value(available_positions[:num_available])
+        modified_sequence[target_pos], modified_sequence[pos_source] = \
+            modified_sequence[pos_source], modified_sequence[target_pos]
+
+    # Negative swap (operates on the result of the positive swap). The negative charges
+    # are moved to the opposite side of the sequence from the positive charges.
+    if not pos_target_is_right: # Negative target is right
+        num_available = fast_kappa.positions_without_value(
+            modified_sequence, max(half_len, neg_source + 1), seq_length, -1, is_fixed, any_fixed, available_positions)
+    else: # Negative target is left
+        num_available = fast_kappa.positions_without_value(
+            modified_sequence, 0, min(half_len, neg_source), -1, is_fixed, any_fixed, available_positions)
+    if num_available > 0:
+        target_pos = choose_random_value(available_positions[:num_available])
+        modified_sequence[target_pos], modified_sequence[neg_source] = \
+            modified_sequence[neg_source], modified_sequence[target_pos]
+
+    return modified_sequence
+
+
 def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices=None):
     """
     Alternative aggressive increase_kappa function that systematically moves charges
     toward sequence ends to maximize asymmetry. This function is designed to avoid
     getting stuck in local optima that plague the standard increase_kappa function.
-    This is a fully vectorized implementation for maximum speed.
+    This is a fully vectorized implementation for maximum speed. If only one sequence
+    is passed in, increase_kappa_aggressive_single_sequence is used instead, which
+    returns the same sequence but is faster for a single sequence.
 
     Parameters
     ----------
@@ -333,6 +662,13 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
     # Convert to numpy array for easier manipulation
     seqs_array = np.array(ternarized_sequences)
     n_sequences, seq_length = seqs_array.shape
+
+    # If there is only one sequence, use the version of this function for a single
+    # sequence. It returns the same sequence but is faster because it does not need
+    # to make masks for a matrix of sequences. optimize_kappa calls this function with
+    # one sequence at a time, so this is how this function is used most of the time.
+    if n_sequences == 1:
+        return [increase_kappa_aggressive_single_sequence(seqs_array[0], fixed_indices=fixed_indices)]
 
     # Handle fixed indices
     if fixed_indices is not None:
@@ -403,14 +739,14 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
             target_range = right_target_range
             available = target_range[(seqs_array[seq_idx, target_range] != 1) & (target_range > source_pos)]
             if len(available) > 0:
-                target_pos = np.random.choice(available)
+                target_pos = choose_random_value(available)
                 temp_sequences[seq_idx, target_pos], temp_sequences[seq_idx, source_pos] = \
                     temp_sequences[seq_idx, source_pos], temp_sequences[seq_idx, target_pos]
         else:
             target_range = left_target_range
             available = target_range[(seqs_array[seq_idx, target_range] != 1) & (target_range < source_pos)]
             if len(available) > 0:
-                target_pos = np.random.choice(available)
+                target_pos = choose_random_value(available)
                 temp_sequences[seq_idx, target_pos], temp_sequences[seq_idx, source_pos] = \
                     temp_sequences[seq_idx, source_pos], temp_sequences[seq_idx, target_pos]
 
@@ -421,14 +757,14 @@ def increase_kappa_aggressive(ternarized_sequences, window_size=5, fixed_indices
             target_range = right_target_range
             available = target_range[(temp_sequences[seq_idx, target_range] != -1) & (target_range > source_pos)]
             if len(available) > 0:
-                target_pos = np.random.choice(available)
+                target_pos = choose_random_value(available)
                 temp_sequences[seq_idx, target_pos], temp_sequences[seq_idx, source_pos] = \
                     temp_sequences[seq_idx, source_pos], temp_sequences[seq_idx, target_pos]
         else: # Negative target is left
             target_range = left_target_range
             available = target_range[(temp_sequences[seq_idx, target_range] != -1) & (target_range < source_pos)]
             if len(available) > 0:
-                target_pos = np.random.choice(available)
+                target_pos = choose_random_value(available)
                 temp_sequences[seq_idx, target_pos], temp_sequences[seq_idx, source_pos] = \
                     temp_sequences[seq_idx, source_pos], temp_sequences[seq_idx, target_pos]
     

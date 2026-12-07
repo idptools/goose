@@ -5,12 +5,14 @@ are the amiono acids and the values are the probabilities for each amino acid as
 as well as the desired number of sequences and the sequence length. 
 '''
 
+import math
 import numpy as np
 from goose.data import aa_list_probabilities as aa_probs
 
 from typing import List, Dict, Optional
 from dataclasses import dataclass
 
+from goose.backend import random_choice
 from goose.backend.parameters import calculate_max_charge
 from goose.goose_exceptions import GooseInputError
 
@@ -556,8 +558,9 @@ class SequenceGenerator:
                 total_charged = num_positive[i] + num_negative[i]
                 
                 if total_charged > 0:
-                    # Randomly select positions for charges
-                    charged_positions = np.random.choice(length, total_charged, replace=False)
+                    # Randomly select positions for charges (same as np.random.choice(length,
+                    # total_charged, replace=False), but faster)
+                    charged_positions = random_choice.choose_positions_without_replacement(length, total_charged)
 
                     # Set positive charges
                     if num_positive[i] > 0:
@@ -585,6 +588,12 @@ class SequenceGenerator:
             local_positive_array = np.array(local_positive_indices)
             local_negative_array = np.array(local_negative_indices)
 
+            # The residues are chosen with the functions in random_choice, which choose the same
+            # residues as np.random.choice but are faster. For the neutral residues this can only
+            # be done if np.random.choice would accept the probabilities, which is checked here
+            # once for all sequences.
+            probabilities_can_be_used = random_choice.probabilities_can_be_used(probabilities)
+
             # Now fill in the actual amino acids based on charge patterns
             for i in range(num_sequences):
                 # Get masks for different charge types
@@ -596,16 +605,24 @@ class SequenceGenerator:
                 # np.count_nonzero is faster than np.sum for counting the True values in a mask
                 pos_count = np.count_nonzero(pos_mask)
                 if pos_count > 0:
-                    sequences_array[i, pos_mask] = np.random.choice(
-                        local_positive_array, size=pos_count, p=positive_weights
-                    )
+                    if positive_weights is None:
+                        sequences_array[i, pos_mask] = random_choice.choose_with_replacement(
+                            local_positive_array, pos_count)
+                    else:
+                        sequences_array[i, pos_mask] = np.random.choice(
+                            local_positive_array, size=pos_count, p=positive_weights
+                        )
                     
                 # Fill negative positions with negative amino acids
                 neg_count = np.count_nonzero(neg_mask)
                 if neg_count > 0:
-                    sequences_array[i, neg_mask] = np.random.choice(
-                        local_negative_array, size=neg_count, p=negative_weights
-                    )
+                    if negative_weights is None:
+                        sequences_array[i, neg_mask] = random_choice.choose_with_replacement(
+                            local_negative_array, neg_count)
+                    else:
+                        sequences_array[i, neg_mask] = np.random.choice(
+                            local_negative_array, size=neg_count, p=negative_weights
+                        )
                     
                 # Fill neutral positions using probability distribution
                 neutral_count = np.count_nonzero(neutral_mask)
@@ -621,11 +638,15 @@ class SequenceGenerator:
                     uncharged_probs = uncharged_probs / neutral_weight
                     
                     # Choose neutral amino acids based on probabilities
-                    neutral_choices = np.random.choice(
-                        self.uncharged_residues_indices,
-                        size=neutral_count,
-                        p=uncharged_probs
-                    )
+                    if probabilities_can_be_used and math.isfinite(neutral_weight):
+                        neutral_choices = random_choice.choose_with_probabilities(
+                            self.uncharged_residues_indices, neutral_count, uncharged_probs)
+                    else:
+                        neutral_choices = np.random.choice(
+                            self.uncharged_residues_indices,
+                            size=neutral_count,
+                            p=uncharged_probs
+                        )
                     
                     sequences_array[i, neutral_mask] = neutral_choices
         

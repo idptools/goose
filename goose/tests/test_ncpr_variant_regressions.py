@@ -28,7 +28,7 @@ def test_unchanged_charge_counts_skip_relaxed_disorder_retry(monkeypatch, target
 def test_unchanged_charge_counts_are_checked_once_in_strict_mode(monkeypatch):
     predictions = []
 
-    def predict(sequences, *, version):
+    def predict(sequences, *, version, device):
         predictions.extend(sequences)
         return [(seq, np.full(len(seq), 0.4)) for seq in sequences]
 
@@ -115,7 +115,7 @@ def test_kappa_is_skipped_if_either_charge_composition_is_ineligible(
     sequence = 'K' * positive + 'E' * negative + 'G' * (100 - positive - negative)
     predictions = []
 
-    def predict(sequences, *, version):
+    def predict(sequences, *, version, device):
         predictions.extend(sequences)
         return [(seq, np.ones(len(seq))) for seq in sequences]
 
@@ -183,7 +183,7 @@ def test_retries_predict_reference_and_duplicate_candidates_once(monkeypatch):
     scores = {MIXED_CHARGE: 0.3, first: 0.2, second: 0.4}
     predictions = []
 
-    def predict(sequences, *, version):
+    def predict(sequences, *, version, device):
         predictions.extend(sequences)
         return [(seq, np.full(len(seq), scores[seq])) for seq in sequences]
 

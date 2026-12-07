@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Tuple, Dict, Callable, Union, List
 from enum import Enum
 from functools import lru_cache as _lru_cache
+import inspect as _inspect
 import math as _math
 import numpy as np
 import statistics as stat
@@ -10,9 +11,14 @@ import logging
 import sparrow
 import metapredict as meta
 import finches
+import torch
 from sparrow.data.amino_acids import AA_hydro_KD as _AA_HYDRO_KD
+from sparrow.predictors import batch_predict as _batch_predict
 
+from goose.backend import goose_tools as _goose_tools
+from goose.backend import parameters as _parameters
 from goose.backend.optimizer_tools import MatrixManipulation, VectorManipulation
+from goose.backend_property_calculation.calculate_kappa import kappa as _calculate_kappa_batch
 
 
 _PROFILE_AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
@@ -29,6 +35,14 @@ _KAPPA_PROFILE_TRANSLATION = str.maketrans({
     residue: 'K' if residue in 'KR' else 'E' if residue in 'DE' else 'A'
     for residue in _PROFILE_AMINO_ACIDS
 })
+# The same as numbers (1 for positive, -1 for negative, 0 for neutral), to calculate kappa of many sequences at once.
+_KAPPA_CHARGE_SIGNS = np.zeros(256, dtype=np.int8)
+for _residue in _PROFILE_AMINO_ACIDS:
+    _KAPPA_CHARGE_SIGNS[ord(_residue)] = int(_residue in 'KR') - int(_residue in 'DE')
+# The most sequences that kappa is calculated for at once. GOOSE's kappa calculation adds numbers up in a
+# different order when it is given more than 50 sequences, which changes the last digits of the values.
+# With this limit, the kappa of a sequence never depends on the sequences that it is calculated with.
+_KAPPA_BATCH_SIZE = 50
 
 
 def _rolling_profile(sequence, window_size, weights):
@@ -43,6 +57,13 @@ def _rolling_profile(sequence, window_size, weights):
 def _cached_profile_kappa(charge_pattern):
     # Retain Sparrow's exact normalization, flattening and undefined-value rules.
     # The bounded cache is shared across properties and optimizer candidates.
+    return sparrow.Protein(charge_pattern).kappa
+
+
+@_lru_cache(maxsize=2048)
+def _cached_sequence_kappa(charge_pattern):
+    # Kappa of a whole sequence, kept separately from the kappa of profile windows so
+    # that long sequences do not take the place of the (much shorter) windows in that cache.
     return sparrow.Protein(charge_pattern).kappa
 
 
@@ -117,14 +138,22 @@ class ProteinProperty(ABC):
     Abstract base class for protein sequence properties to be optimized.
     """
     # the multi_target attribute let's us specify which things can actually be specified towards multiple values. 
-    # for example, FCR should only be specified once. However, something like epsilon towards a target 
-    # protein could be specified towards multiple targets and therefore we want this to be True for those classes. 
-    # default is False
+    # for example, something like epsilon towards a target protein could be specified towards multiple targets, 
+    # and a property like FCR can be added twice to set a minimum value and a maximum value. 
+    # default is True. Set to False in a subclass if that property should only be added once.
     multi_target = True  # Class-level attribute - override to limit ability to have multiple targets.
     can_be_linear_profile = True  # Class-level attribute - override to disallow linear profiles
     allow_setting_target_by_sequence = True  # Class-level attribute - override to disallow setting target by sequence.
     can_set_target_sequence_and_target_value = False # whether you can set the target sequence and target value at the same time.
     calculate_in_batch = False  # Whether this property can be calculated in batch mode (default False)
+    # Whether calculate_raw_value already uses the constraint type (as MatchSequenceDisorder does when it
+    # compares disorder profiles). The constraint type is not applied to the value of these properties
+    # again, because that would give an error of 0 for every sequence if the constraint type is minimum.
+    constraint_applied_to_raw_value = False
+    # Whether calculate_raw_value returns how different the sequence is from the target (for example the
+    # difference between two matrices), which is never below 0. A minimum that is not above 0 is always
+    # met for these properties, so it is not allowed (the property would not do anything).
+    raw_value_is_difference_from_target = False
     def __init__(self, target_value: float = None, weight: float = 1.0, 
                  constraint_type: ConstraintType = ConstraintType.EXACT,
                  window_size: int = 5, end_mode: str = 'extend',
@@ -186,6 +215,13 @@ class ProteinProperty(ABC):
         # set target value if needed.
         self.set_target_value()
 
+        # a difference from the target is never below 0, so a minimum that is not above 0 is always met.
+        if (self.raw_value_is_difference_from_target and self.constraint_type == ConstraintType.MINIMUM
+                and self.target_value <= 0):
+            raise ValueError(f"constraint_type='minimum' can not be used with {self.__class__.__name__} unless target_value is above 0. "
+                             f"The value of this property is how different the sequence is from the target, which is never below 0, "
+                             f"so a minimum of {self.target_value} is always met. Use constraint_type='exact' to match the target.")
+
         # by default set variable tracking_property_name to class.name
         self.tracking_property_name = self.__class__.__name__
 
@@ -196,6 +232,9 @@ class ProteinProperty(ABC):
         if self.target_value is not None and self.target_sequence is not None:
             if self.can_set_target_sequence_and_target_value is False:
                 raise ValueError("You cannot set both target_value and target_sequence at the same time.")
+        # keep track of whether the target value was given. If it was not, it comes from the target
+        # sequence (or is not used), and get_init_args should not return it as if it was given.
+        self._target_value_given = self.target_value is not None
         if self.target_value is None:
             if self.allow_setting_target_by_sequence is False:    
                 raise ValueError("You must provide a target_value.")
@@ -279,14 +318,17 @@ class ProteinProperty(ABC):
             Dictionary containing the initialization arguments
         """
         vals = {
-            "target_value": self.target_value,
+            # a target value that came from the target sequence is not returned, because most
+            # properties do not allow a target value and a target sequence to be set together.
+            "target_value": self.target_value if self._target_value_given else None,
             "weight": self.weight,
             "constraint_type": self.constraint_type.value,  # Store as string for JSON compatibility
             "window_size": self.window_size,
             "end_mode": self.end_mode,
             "calculate_as_linear_profile": self.calculate_as_linear_profile,
             "target_sequence": self.target_sequence,
-            "target_profile": self.target_profile.tolist() if self.target_profile is not None else None
+            # the target profile can be a list or a numpy array
+            "target_profile": np.asarray(self.target_profile).tolist() if self.target_profile is not None else None
         }
         return vals
 
@@ -305,7 +347,10 @@ class ProteinProperty(ABC):
         ProteinProperty
             New instance of the property class
         """
-        return cls(**args_dict)
+        # Only pass the arguments that this class takes. get_init_args starts from the arguments of
+        # the base class, and not every subclass takes all of those.
+        accepted_args = _inspect.signature(cls.__init__).parameters
+        return cls(**{name: value for name, value in args_dict.items() if name in accepted_args})
         
 
     @property
@@ -477,6 +522,8 @@ class ProteinProperty(ABC):
             if len(self.target_profile) != seq_profile_length:
                 # use vector manipulation to resize
                 self.target_profile = VectorManipulation.resize_vector(self.target_profile, seq_profile_length)
+            # keep the target profile as a numpy array (resize_vector returns a list)
+            self.target_profile = np.asarray(self.target_profile, dtype=float)
             # set to True so we don't do this again.
             self.target_resized = True
             return self.target_profile
@@ -513,8 +560,18 @@ class ProteinProperty(ABC):
                         return values
                     left = self.window_size // 2
                     right = self.window_size - 1 - left
-                    mode = 'edge' if self.end_mode == 'extend' else 'constant'
-                    return np.pad(values, (left, right), mode=mode)
+                    # Add the values for the ends of the sequence. This is the same as np.pad with
+                    # mode 'edge' (extend) or 'constant' (zeros), which is much slower for short arrays.
+                    num_values = len(values)
+                    profile = np.empty(left + num_values + right, dtype=values.dtype)
+                    profile[left:left + num_values] = values
+                    if self.end_mode == 'extend':
+                        profile[:left] = values[0]
+                        profile[left + num_values:] = values[-1]
+                    else:
+                        profile[:left] = 0
+                        profile[left + num_values:] = 0
+                    return profile
         end = (seq_length-self.window_size)+1
         profile_values=[]
         for i in range(end):
@@ -541,7 +598,9 @@ class ProteinProperty(ABC):
     def get_target_profile(self) -> np.ndarray:
         if self.target_profile is None:
             self.target_profile = self.calculate_linear_profile(self.target_sequence)
-            # take care of resizing
+        # take care of resizing. This is also done for a target profile that was passed
+        # in, which is not always the same length as the sequence that is being made.
+        if self.target_resized == False:
             self.resize_linear_profile()
         return self.target_profile
 
@@ -560,9 +619,17 @@ class ProteinProperty(ABC):
         list of tuples
             Each tuple contains (raw_value, error) for each protein
         """
+        # a linear profile is calculated for one sequence at a time. calculate_raw_value_batch
+        # returns one value for a sequence, not the value of every window.
+        if self.calculate_as_linear_profile:
+            return [self.calculate(protein) for protein in proteins]
         results = []
         batch_calculations = self.calculate_raw_value_batch(proteins)
-        errors = self.calculate_error_batch(batch_calculations)
+        if self.constraint_applied_to_raw_value:
+            errors = [self._calculate_difference_from_target(raw_value) for raw_value in batch_calculations]
+        else:
+            # the errors are returned as python floats, as they are for one sequence at a time.
+            errors = [float(error) for error in self.calculate_error_batch(batch_calculations)]
         for raw_value, error in zip(batch_calculations, errors):
             results.append((raw_value, error))
         return results
@@ -591,9 +658,33 @@ class ProteinProperty(ABC):
             return average_raw_value, error
         else:
             raw_value = self.calculate_raw_value(protein)
-            error = self.calculate_error(raw_value)
+            if self.constraint_applied_to_raw_value:
+                error = self._calculate_difference_from_target(raw_value)
+            else:
+                error = self.calculate_error(raw_value)
             self._current_raw_value = raw_value
             return raw_value, error
+
+    def _calculate_difference_from_target(self, current_value: float) -> float:
+        """
+        Calculate the error for properties where calculate_raw_value already uses the constraint
+        type (see constraint_applied_to_raw_value). The error is the absolute difference from the
+        target value (which is 0 for these properties). The constraint type is not applied here
+        because it was already used in calculate_raw_value.
+
+        Parameters
+        ----------
+        current_value : float
+            The value returned by calculate_raw_value
+
+        Returns
+        -------
+        float
+            The calculated error (always positive)
+        """
+        if not _math.isfinite(current_value):
+            raise ValueError("current_values contains invalid values (NaN/inf) at indices: [0]")
+        return abs(float(current_value) - float(self.target_value))
 
 
 class CustomProperty(ProteinProperty):
@@ -719,8 +810,33 @@ class Kappa(ProteinProperty):
     """
     Calculate the kappa property.
     """
+    calculate_in_batch = True  # Kappa of many sequences can be calculated at the same time
+
     def calculate_raw_value(self, protein: 'sparrow.Protein') -> float:
-        return protein.kappa
+        # Kappa only depends on which positions are positive, negative or neutral, so it is
+        # calculated by Sparrow for that pattern and the value is kept. Many of the sequences that
+        # are tried during optimization have a pattern that was already seen, because a mutation
+        # that changes one neutral residue to another neutral residue does not change the pattern.
+        return _cached_sequence_kappa(protein.sequence.translate(_KAPPA_PROFILE_TRANSLATION))
+
+    def calculate_raw_value_batch(self, proteins: list) -> list:
+        sequences = [protein.sequence for protein in proteins]
+        sequence_length = len(sequences[0])
+        # The sequences are calculated one at a time if a subclass changed calculate_raw_value
+        # (the change would not be used here), or if they can not be put in one array.
+        if (getattr(self.calculate_raw_value, '__func__', None) is not Kappa.calculate_raw_value
+                or any(len(sequence) != sequence_length or not sequence.isascii() for sequence in sequences)):
+            return [self.calculate_raw_value(protein) for protein in proteins]
+        # GOOSE's own kappa calculation, which is made for many sequences. Each window size is
+        # set to 1 if it is above 1, as Sparrow does. The values are within 0.00001 of the values
+        # from Sparrow (Sparrow calculates kappa with 32-bit numbers, this uses 64-bit numbers).
+        residues = np.frombuffer(''.join(sequences).encode('ascii'), dtype=np.uint8)
+        charge_signs = _KAPPA_CHARGE_SIGNS[residues].reshape(len(sequences), sequence_length)
+        kappa_values = []
+        for start in range(0, len(sequences), _KAPPA_BATCH_SIZE):
+            kappa_values.extend(_calculate_kappa_batch(charge_signs[start:start + _KAPPA_BATCH_SIZE],
+                                                       is_ternarized=True, flatten_each_window=True).tolist())
+        return kappa_values
 
     def _calculate_linear_profile_fast(self, sequence):
         if getattr(self.calculate_raw_value, '__func__', None) is not Kappa.calculate_raw_value:
@@ -738,15 +854,41 @@ class RadiusOfGyration(ProteinProperty):
     """
     Calculate the Radius of gyration
     """
+    calculate_in_batch = True  # The network can predict many sequences at the same time
+
     def calculate_raw_value(self, protein: 'sparrow.Protein') -> float:
-        return protein.predictor.radius_of_gyration()
+        # no gradients are needed for a prediction. The value is the same without tracking them.
+        with torch.no_grad():
+            return protein.predictor.radius_of_gyration()
+
+    def calculate_raw_value_batch(self, proteins: list) -> list:
+        # a subclass that changed calculate_raw_value is calculated one sequence at a time (the change would not be used here).
+        if getattr(self.calculate_raw_value, '__func__', None) is not RadiusOfGyration.calculate_raw_value:
+            return [self.calculate_raw_value(protein) for protein in proteins]
+        # The same network as for one sequence. The values can differ from the values for one sequence at a
+        # time by about 0.00001, because the network uses 32-bit numbers and adds them up in a different order.
+        predictions = _batch_predict.batch_predict([protein.sequence for protein in proteins], 'scaled_rg', show_progress_bar=False)
+        return [float(predictions[i][1]) for i in range(len(proteins))]
 
 class EndToEndDistance(ProteinProperty):
     """
-    Calculate the Radius of gyration
+    Calculate the End-to-end distance
     """
+    calculate_in_batch = True  # The network can predict many sequences at the same time
+
     def calculate_raw_value(self, protein: 'sparrow.Protein') -> float:
-        return protein.predictor.end_to_end_distance()
+        # no gradients are needed for a prediction. The value is the same without tracking them.
+        with torch.no_grad():
+            return protein.predictor.end_to_end_distance()
+
+    def calculate_raw_value_batch(self, proteins: list) -> list:
+        # a subclass that changed calculate_raw_value is calculated one sequence at a time (the change would not be used here).
+        if getattr(self.calculate_raw_value, '__func__', None) is not EndToEndDistance.calculate_raw_value:
+            return [self.calculate_raw_value(protein) for protein in proteins]
+        # The same network as for one sequence. The values can differ from the values for one sequence at a
+        # time by about 0.00001, because the network uses 32-bit numbers and adds them up in a different order.
+        predictions = _batch_predict.batch_predict([protein.sequence for protein in proteins], 'scaled_re', show_progress_bar=False)
+        return [float(predictions[i][1]) for i in range(len(proteins))]
 
 
 class AminoAcidFractions(ProteinProperty):
@@ -852,31 +994,44 @@ class FractionDisorder(ProteinProperty):
     """
     Calculates the amount of disorder in
     the current sequence. 
+
+    The disorder is predicted by metapredict on ``device``: 'cpu' (the default), 'mps' (the GPU
+    of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index N). The cpu is the
+    fastest for the few sequences that are predicted at a time during an optimization.
     """
     can_be_linear_profile = False  # Disorder fraction does not make sense as a linear profile
     calculate_in_batch = True  # Disorder can be calculated in batch mode
+    # The device that is used if an instance does not have its own (a subclass with an __init__ that does not set it).
+    device = _parameters.METAPREDICT_DEFAULT_DEVICE
     def __init__(self, target_value: float=None, weight: float = 1.0, disorder_cutoff: float = 0.5,
                  constraint_type: ConstraintType = ConstraintType.EXACT,
-                 target_sequence: str = None):
+                 target_sequence: str = None, device: str = _parameters.METAPREDICT_DEFAULT_DEVICE):
         # Store the disorder_cutoff parameter
         self.disorder_cutoff = disorder_cutoff
+        # Store the device that disorder is predicted on. This is done before the parent class is set
+        # up, because the parent class predicts the disorder of the target sequence if there is one.
+        self.device = _goose_tools.check_device(device)
         # Pass all other parameters to the parent class
         super().__init__(target_value=target_value, weight=weight, constraint_type=constraint_type,
                          target_sequence=target_sequence)
 
     def get_init_args(self) -> dict:
-        """Override to include disorder_cutoff parameter"""
+        """Override to include disorder_cutoff and device parameters"""
         base_args = super().get_init_args()
         base_args['disorder_cutoff'] = self.disorder_cutoff
+        base_args['device'] = self.device
         return base_args
 
     def calculate_raw_value(self, protein: 'sparrow.Protein') -> float:
-        disorder = meta.predict_disorder(protein.sequence)
+        disorder = meta.predict_disorder(protein.sequence, device=self.device)
         return (disorder > self.disorder_cutoff).sum() / len(disorder)
     
     def calculate_raw_value_batch(self, proteins: list) -> list:
+        # a subclass that changed calculate_raw_value is calculated one sequence at a time (the change would not be used here).
+        if getattr(self.calculate_raw_value, '__func__', None) is not FractionDisorder.calculate_raw_value:
+            return [self.calculate_raw_value(protein) for protein in proteins]
         sequences = [p.sequence for p in proteins]
-        disorder_with_seqs = meta.predict_disorder(sequences)
+        disorder_with_seqs = meta.predict_disorder(sequences, device=self.device)
         disorder = np.array([d[1] for d in disorder_with_seqs])
         frac_disorder = (disorder > self.disorder_cutoff).sum(axis=1) / disorder.shape[1]
         results = frac_disorder.tolist()
@@ -885,39 +1040,53 @@ class FractionDisorder(ProteinProperty):
 
 class MatchSequenceDisorder(ProteinProperty):
     """
-    Matches the disorder of a specified sequence. By default, the 
-    specified sequence sets the MINIMUM disorder. 
-    You can also try to get the exact disorder.
+    Matches the disorder of a specified sequence. By default 
+    (constraint_type='exact'), the disorder of the specified sequence 
+    is matched as closely as possible. With constraint_type='minimum',
+    the specified sequence sets the MINIMUM disorder at each position,
+    and with constraint_type='maximum' it sets the MAXIMUM disorder.
 
+    The disorder is predicted by metapredict on ``device``: 'cpu' (the default), 'mps' (the GPU
+    of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index N). The cpu is the
+    fastest for the few sequences that are predicted at a time during an optimization.
     """
     # This property already works with profiles inherently, so disable linear profile mode
     can_be_linear_profile = False
     can_set_target_sequence_and_target_value = True
+    # calculate_raw_value uses the constraint type when it compares the disorder profiles.
+    constraint_applied_to_raw_value = True
+    calculate_in_batch = True  # Disorder can be calculated in batch mode
+    # The device that is used if an instance does not have its own (a subclass with an __init__ that does not set it).
+    device = _parameters.METAPREDICT_DEFAULT_DEVICE
     def __init__(self, target_sequence: str,
-                 weight: float = 1.0, constraint_type: ConstraintType = ConstraintType.EXACT):
+                 weight: float = 1.0, constraint_type: ConstraintType = ConstraintType.EXACT,
+                 device: str = _parameters.METAPREDICT_DEFAULT_DEVICE):
         # Store the specific parameters for this class
         self.target_sequence = target_sequence
         self.target_disorder = None
+        # the device that disorder is predicted on
+        self.device = _goose_tools.check_device(device)
         # Pass all other parameters to the parent class
         super().__init__(target_value=0.0, weight=weight, constraint_type=constraint_type,
                          target_sequence=target_sequence)
 
     def get_init_args(self) -> dict:
-        """Override to include target_sequence and exact_match parameters"""
+        """Override to include target_sequence and device parameters"""
         base_args = super().get_init_args()
         base_args.update({
             'target_sequence': self.target_sequence,
+            'device': self.device,
         })
         return base_args
 
     def set_initial_disorder(self):
         if self.target_disorder is None:
-            self.target_disorder = meta.predict_disorder(self.target_sequence)
+            self.target_disorder = meta.predict_disorder(self.target_sequence, device=self.device)
         return self.target_disorder
 
     def calculate_raw_value(self, protein: 'sparrow.Protein') -> float:
         target_disorder = self.set_initial_disorder()
-        disorder = meta.predict_disorder(protein.sequence)
+        disorder = meta.predict_disorder(protein.sequence, device=self.device)
         if self.constraint_type == ConstraintType.EXACT:
             err = np.sum(np.abs(disorder - target_disorder))
         elif self.constraint_type == ConstraintType.MINIMUM:
@@ -928,6 +1097,28 @@ class MatchSequenceDisorder(ProteinProperty):
             raise ValueError(f"Unknown constraint type: {self.constraint_type}. Should not have made it this far, contact dev please. ")
         # normalize to length. 
         return err / len(target_disorder)
+
+    def calculate_raw_value_batch(self, proteins: list) -> list:
+        # a subclass that changed calculate_raw_value is calculated one sequence at a time (the change would not be used here).
+        if getattr(self.calculate_raw_value, '__func__', None) is not MatchSequenceDisorder.calculate_raw_value:
+            return [self.calculate_raw_value(protein) for protein in proteins]
+        target_disorder = self.set_initial_disorder()
+        sequences = [p.sequence for p in proteins]
+        # The disorder scores can differ from the scores for one sequence at a time by 0.0001.
+        disorder_with_seqs = meta.predict_disorder(sequences, device=self.device)
+        disorder = np.array([d[1] for d in disorder_with_seqs])
+        # the same as calculate_raw_value, for every sequence (row)
+        if self.constraint_type == ConstraintType.EXACT:
+            err = np.sum(np.abs(disorder - target_disorder), axis=1)
+        elif self.constraint_type == ConstraintType.MINIMUM:
+            err = np.sum(np.maximum(0, target_disorder - disorder), axis=1)
+        elif self.constraint_type == ConstraintType.MAXIMUM:
+            err = np.sum(np.maximum(0, disorder - target_disorder), axis=1)
+        else:
+            raise ValueError(f"Unknown constraint type: {self.constraint_type}. Should not have made it this far, contact dev please. ")
+        # normalize to length.
+        results = (err / len(target_disorder)).tolist()
+        return results
 
 
 class MatchingResidues(ProteinProperty):
@@ -960,9 +1151,14 @@ class MatchingResidues(ProteinProperty):
         if self.verified_length is False:
             if self.target_value > len(protein.sequence):
                 raise ValueError(f"The target_value is greater than the length of the protein sequence. Please use a value less than or equal to {len(protein.sequence)}.")
+            # every position in the sequence is compared to the same position in the target sequence.
+            if len(self.target_sequence) < len(protein.sequence):
+                raise ValueError(f"The target_sequence has {len(self.target_sequence)} residues, but the sequence being optimized has {len(protein.sequence)}. "
+                                 f"The target_sequence must be at least as long as the sequence being optimized.")
             self.verified_length = True
-        return sum([1 for i in range(len(protein.sequence)) 
-                    if protein.sequence[i] == self.target_sequence[i]])
+        # the target sequence is at least as long as the sequence, so every position of the sequence is compared.
+        return sum([1 for residue, target_residue in zip(protein.sequence, self.target_sequence)
+                    if residue == target_residue])
 
 #=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=    
 #=-=-=-=-=-=- EpsilonProperty base class for relatively simple epsilon properties -=-=-=-=-=-=
@@ -983,7 +1179,9 @@ class EpsilonProperty(ProteinProperty):
         self.model = model.lower()
         self._loaded_model = preloaded_model
         self._loaded_imc_object = None
-        
+        # whether the model was passed in (and was not loaded by this property, see __getstate__)
+        self._model_was_preloaded = preloaded_model is not None
+
         # Handle preloaded model type detection following GOOSE's validation patterns
         if preloaded_model is not None:
             self._detect_preloaded_model_type(preloaded_model)
@@ -1001,6 +1199,31 @@ class EpsilonProperty(ProteinProperty):
             'model': self.model
         })
         return base_args
+
+    def __getstate__(self) -> dict:
+        """
+        What is kept when the property is pickled (or copied with the copy module). It is
+        pickled to send it to worker processes when several sequences are made at the same
+        time (see SequenceOptimizer.run).
+
+        A model that the property loaded itself is not kept, because the models can not be
+        pickled. The copy of the property loads the model again when it needs it, as the
+        property did. A model that was passed in as ``preloaded_model`` is kept, because the
+        copy has to use that model and not a new one. A property with such a model can
+        therefore not be pickled.
+
+        Returns
+        -------
+        dict
+            The attributes of the property
+        """
+        state = self.__dict__.copy()
+        if not state.get('_model_was_preloaded', False):
+            # _imc_object is the interaction object of the model, which the folded domain properties keep
+            for name in ('_loaded_model', '_loaded_imc_object', '_imc_object'):
+                if name in state:
+                    state[name] = None
+        return state
 
     def _detect_preloaded_model_type(self, preloaded_model):
         """
@@ -1112,6 +1335,8 @@ class ChemicalFingerprint(EpsilonProperty):
     """
     can_be_linear_profile = False
     can_set_target_sequence_and_target_value = True
+    # calculate_raw_value returns the difference from the target fingerprint.
+    raw_value_is_difference_from_target = True
     def __init__(self, target_sequence: str, target_value: float = 0.0, 
                  weight: float = 1.0, model: str = 'mpipi', preloaded_model = None, 
                  window_size:int = 15, constraint_type = ConstraintType.EXACT):
@@ -1210,6 +1435,7 @@ class EpsilonMatrixProperty(EpsilonProperty):
     """
     can_be_linear_profile = False  # Class-level attribute - override to disallow linear profiles
     can_set_target_sequence_and_target_value = True  # You can set both target sequence and target value
+    raw_value_is_difference_from_target = True  # calculate_raw_value returns the difference from the target matrix
     def __init__(self, sequence: str, target_sequence: str, target_value: float = 0.0,
                  weight: float = 1.0, constraint_type = ConstraintType.EXACT,
                  model: str = 'mpipi', preloaded_model = None,
@@ -1565,10 +1791,11 @@ class ModifyMatrixValues(EpsilonMatrixProperty):
 
     def _manipulate_matrix(self, matrix: np.ndarray) -> np.ndarray:
         """manipulate that matrix. """
-        return MatrixManipulation.multiply_values_of_matrix(
-            MatrixManipulation.multiply_values_of_matrix(
-            matrix, self.attractive_multiplier, only_negative=True),
-            self.repulsive_multiplier, only_positive=True)
+        # The attractive and repulsive values are found before anything is multiplied. Otherwise
+        # a negative attractive_multiplier makes the attractive values positive, and they would
+        # then be multiplied by the repulsive_multiplier too.
+        return MatrixManipulation.multiply_attractive_and_repulsive_values(
+            matrix, self.attractive_multiplier, self.repulsive_multiplier)
         
         
 
@@ -1625,7 +1852,8 @@ class FDSurfaceEpsilonProperty(EpsilonProperty):
                  model: str = 'mpipi', preloaded_model=None, constraint_type=ConstraintType.EXACT,
                  probe_radius: float = 1.4, surface_thresh: float = 0.10, sasa_mode: str = 'v1', 
                  fd_start: int = None, fd_end: int = None):
-        super().__init__(target_value, sequence, weight, constraint_type, model, preloaded_model)
+        # These are set before the base class is initialized. If the target value is not given, the
+        # base class calculates it from the sequence, which needs the folded domain.
         self.sequence = sequence
         self.folded_domain = folded_domain
         self.path_to_folded_domain = path_to_folded_domain
@@ -1635,6 +1863,7 @@ class FDSurfaceEpsilonProperty(EpsilonProperty):
         self.fd_start = fd_start
         self.fd_end = fd_end
         self._imc_object = None  # Cache for expensive IMC object loading
+        super().__init__(target_value, sequence, weight, constraint_type, model, preloaded_model)
 
     def get_init_args(self) -> dict:
         """Override to include folded_domain parameter"""
@@ -1729,7 +1958,7 @@ class FDMeanSurfaceEpsilon(FDSurfaceEpsilonProperty):
             "path_to_folded_domain": self.path_to_folded_domain,
             "weight": self.weight,
             "model": self.model,
-            "preloaded_model": self.preloaded_model,
+            "preloaded_model": self._loaded_model,
             "constraint_type": self.constraint_type,
             "probe_radius": self.probe_radius,
             "surface_thresh": self.surface_thresh,
@@ -1758,6 +1987,8 @@ class FDSurfaceEpsilon(FDSurfaceEpsilonProperty):
     """
     Class for calculating surface epsilon values for folded domain proteins.
     """
+    # calculate_raw_value returns the difference from the target surface epsilon values.
+    raw_value_is_difference_from_target = True
     def __init__(self, sequence: str, attractive_multiplier: float = 1, repulsive_multiplier: float = 1,
                  target_value: float = 0, folded_domain: 'finches.folded_domain.FoldedDomain' = None,
                  path_to_folded_domain: str = None, weight: float = 1.0,
@@ -1782,7 +2013,7 @@ class FDSurfaceEpsilon(FDSurfaceEpsilonProperty):
             "path_to_folded_domain": self.path_to_folded_domain,
             "weight": self.weight,
             "model": self.model,
-            "preloaded_model": self.preloaded_model,
+            "preloaded_model": self._loaded_model,
             "constraint_type": self.constraint_type,
             "probe_radius": self.probe_radius,
             "surface_thresh": self.surface_thresh,
@@ -1813,8 +2044,9 @@ class FDSurfaceEpsilon(FDSurfaceEpsilonProperty):
     def _initialize_target_epsilon(self):
         if self._target_surface_epsilon is None:
             self._target_surface_epsilon = self.calculate_surface_epsilon(self.sequence)
-            self._target_surface_epsilon = VectorManipulation.multiply_attractive_force(self._target_surface_epsilon, self.attractive_multiplier)
-            self._target_surface_epsilon = VectorManipulation.multiply_repulsive_force(self._target_surface_epsilon, self.repulsive_multiplier)
+            # the attractive and repulsive values are found before anything is multiplied (see ModifyMatrixValues).
+            self._target_surface_epsilon = VectorManipulation.multiply_attractive_and_repulsive_force(
+                self._target_surface_epsilon, self.attractive_multiplier, self.repulsive_multiplier)
         return self._target_surface_epsilon
     
     def calculate_raw_value(self, protein):
@@ -1840,6 +2072,8 @@ class FDSurfacePatchInteractions(FDSurfaceEpsilonProperty):
     """
     Class for calculating surface patch interactions for folded domain proteins.
     """
+    # calculate_raw_value returns the difference from the target surface patch interactions.
+    raw_value_is_difference_from_target = True
     def __init__(self, sequence: str, attractive_multiplier: float = 1, repulsive_multiplier: float = 1,
                  target_value: float = 0, folded_domain: 'finches.folded_domain.FoldedDomain' = None,
                  path_to_folded_domain: str = None, weight: float = 1.0,
@@ -1866,7 +2100,7 @@ class FDSurfacePatchInteractions(FDSurfaceEpsilonProperty):
             "path_to_folded_domain": self.path_to_folded_domain,
             "weight": self.weight,
             "model": self.model,
-            "preloaded_model": self.preloaded_model,
+            "preloaded_model": self._loaded_model,
             "constraint_type": self.constraint_type,
             "probe_radius": self.probe_radius,
             "surface_thresh": self.surface_thresh,
@@ -1906,15 +2140,11 @@ class FDSurfacePatchInteractions(FDSurfaceEpsilonProperty):
             # Calculate target matrix
             target_matrix = self.calculate_surface_epsilon(self.sequence)
             
-            # Apply multipliers using matrix manipulation
-            if self.attractive_multiplier != 1.0:
-                target_matrix = MatrixManipulation.multiply_values_of_matrix(
-                    target_matrix, self.attractive_multiplier, only_negative=True
-                )
-            
-            if self.repulsive_multiplier != 1.0:
-                target_matrix = MatrixManipulation.multiply_values_of_matrix(
-                    target_matrix, self.repulsive_multiplier, only_positive=True
+            # Apply multipliers using matrix manipulation. The attractive and repulsive values
+            # are found before anything is multiplied (see ModifyMatrixValues).
+            if self.attractive_multiplier != 1.0 or self.repulsive_multiplier != 1.0:
+                target_matrix = MatrixManipulation.multiply_attractive_and_repulsive_values(
+                    target_matrix, self.attractive_multiplier, self.repulsive_multiplier
                 )
             
             # Resize if needed based on sequence length hint

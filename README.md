@@ -297,6 +297,12 @@ If you want to run the test suite, install the test extra, which currently inclu
 
 * `pytest>=6.1.2`
 
+**Optional speed dependency**
+
+* `numba`
+
+If `numba` is installed, GOOSE compiles its kappa calculations with it, and the part of the `SequenceOptimizer` that chooses the guided candidates. This makes the kappa optimization several times faster (a whole request for a sequence or variant with a specific kappa was 5 to 70% faster in tests, because the disorder prediction takes most of the rest of the time). The guided candidates are chosen 2 to 4 times faster, which made runs of the `SequenceOptimizer` up to 13% faster in tests (2 to 6% for most of them). GOOSE works without `numba` and makes exactly the same sequences either way. To install it, run `pip install numba` (or install GOOSE with the `fast` extra). The first time GOOSE uses the compiled functions after it is installed or updated, numba compiles them, which takes one to two seconds in total. After that, they are loaded when they are first used in a Python session, which takes about a tenth of a second.
+
 In practice, the two most important non-PyPI dependencies for GOOSE functionality are `sparrow` and `finches`, which are installed directly from their GitHub repositories during installation.
 
 ### System Requirements

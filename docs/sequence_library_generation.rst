@@ -208,7 +208,8 @@ target ``rg`` or ``re`` and a name.
    print(targets[1])
    # {'D': 0.04, 'counts': {'D': 1}, 'name': 'D_0.04'}
 
-All three new generators forward disorder settings and other supported options
+All three new generators forward disorder settings (including ``device``, the
+device that disorder is predicted on, which is the CPU by default) and other supported options
 to their corresponding ``create`` functions. Fractions and dimensions use
 ``attempts``; classes use ``num_attempts``. Their library defaults are 200
 attempts per sequence. Lower these for a faster exploratory run, or raise them

@@ -4,15 +4,19 @@ SequenceOptimizer rewrite. Trying to make it work better
 for properties that have variable ranges of values. 
 """
 
+import copy
 import logging
 import math
 import random
+import time
 from collections import deque
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 import numpy as np
 import sparrow
 from tqdm.auto import tqdm
 
+from goose.backend import optimizer_guidance
+from goose.backend import optimizer_many_runs
 from goose.backend import optimizer_properties
 from goose.backend.fast_mutations import (
     cython_make_point_mutation as make_point_mutation,
@@ -22,6 +26,26 @@ from goose.backend.fast_mutations import cython_shuffle_sequence as shuffle_sequ
 
 from goose.backend.optimizer_properties import ProteinProperty
 from goose.data import amino_acids
+
+# The number of single mutations that are used to estimate how much one mutation changes each
+# property. This is only done for properties that were added without a tolerance.
+MUTANTS_FOR_PROPERTY_STEP = 50
+
+# A change of a property between two sequences that is smaller than this fraction of the largest change
+# is a rounding difference, not a change of the property. Two sequences with the same value of a
+# property can get values that differ in the last digits, because the numbers are added up in another
+# order (for example when a property is calculated for many sequences at once).
+ROUNDING_ERROR_FRACTION = 1e-9
+
+# The normalized error of a property when its raw error is as large as its scale (for example, when
+# it is exactly at its tolerance). Normalized errors are multiples of this, so they do not depend
+# on the units of the property. The value keeps them in the range that the adaptive scaling was
+# made for (it is the same as the default high_error_threshold).
+NORMALIZED_ERROR_AT_SCALE = 0.05
+
+# When several sequences are made at the same time, a run that ended with the sequence of another
+# run is made again with new random numbers. This is how often that is tried before it is an error.
+ATTEMPTS_FOR_DIFFERENT_SEQUENCES = 3
 
 
 # ==============================================================================
@@ -106,11 +130,13 @@ class SequenceOptimizer:
         enable_early_convergence: bool = False,
         convergence_patience: int = 20,  # Reduced patience for faster adaptation
         # Error tolerance parameters
-        error_tolerance: Optional[float] = 1e-6,  # Stop when total error below this value
+        error_tolerance: Optional[float] = 1e-6,  # Tolerance for properties added without their own tolerance
         enable_error_tolerance: bool = True,  # Enable error tolerance early stopping
         # Mutation parameters
         num_candidates: int = 5,  # Significantly more candidates for better exploration
-        num_starting_candidates: int = 1000,  # allow setting different number of starting candidates to explore more seq space.
+        num_starting_candidates: int = 100,  # allow setting different number of starting candidates to explore more seq space.
+        num_swap_candidates: int = 1,  # extra candidates per iteration that swap the residues at two positions
+        enable_guided_candidates: bool = True,  # choose two candidates per iteration with a model of the properties
         min_mutations: int = 1,
         max_mutations: int = 15,  # Allow more aggressive mutations
         mutation_ratio: int = 10,  # More mutations per sequence (length/10 vs length/20)
@@ -134,7 +160,7 @@ class SequenceOptimizer:
         max_scale: float = 8.0,  # Allow higher maximum scaling
         # Stagnation parameters
         stagnation_improvement_threshold: float = 0.005,  # More sensitive to stagnation
-        improvement_trend_threshold: float = -0.001,
+        improvement_trend_threshold: float = -0.0001,  # Relative trend above which a property counts as not improving
         stagnation_boost_factor: float = 2.0,  # Stronger boost when stagnant
         # --- Multi-objective behavior controls ---
         enforce_raw_monotonicity: bool = False,  # If True, candidates must not
@@ -159,7 +185,7 @@ class SequenceOptimizer:
                                                    # diversity injection.
         seed: Optional[int] = None,  # Optional seed for the optimizer's local RNG.
         max_cache_size: int = 1000,  # Maximum sequences kept in the property
-                                     # evaluation cache (LRU eviction). The
+                                     # evaluation cache (oldest removed first). The
                                      # sequence-id map shares this bound.
         # --- Elite pool / population diversity (Round 5, #13) ---
         elite_pool_size: int = 1,  # K elite sequences kept as parents. Default
@@ -215,13 +241,58 @@ class SequenceOptimizer:
         convergence_patience : int
             Number of iterations to wait after convergence before stopping - DEFAULT: 20
         error_tolerance : float, optional
-            Stop optimization when total error falls below this value (None = disabled)
+            Tolerance for properties that were added without their own ``tolerance``.
+            Optimization stops when every property is within its tolerance, and a property
+            without its own tolerance has to have a raw error at or below this value.
+            If None, those properties have to match their target exactly. This does not
+            turn early stopping off (use ``enable_error_tolerance=False`` for that).
         enable_error_tolerance : bool
             Enable error tolerance early stopping - DEFAULT: True
         num_candidates : int
             Number of candidate sequences to generate per iteration - DEFAULT: 5 to keep things fast. 
+            Must be at least 2 because the first candidate is always the current sequence.
         num_starting_candidates : int
-            Number of diverse starting sequences to evaluate - DEFAULT: 100 for better starting point
+            Number of diverse starting sequences to evaluate - DEFAULT: 100. The best of them is the
+            sequence that optimization starts from. Most runs need fewer evaluations to optimize the
+            sequence than it takes to evaluate 1000 starting sequences, so 100 is several times faster
+            for them. A better start saves iterations on hard problems: in tests on 25 problems, 100
+            starting sequences solved slightly fewer runs within 1000 iterations than 1000 starting
+            sequences (1431 against 1453 of 1500), and as many with ``max_iterations=1180``, which is
+            still fewer evaluations. Not used if a starting sequence is set with ``set_initial_sequence``.
+        num_swap_candidates : int
+            Number of candidate sequences per iteration that are made by swapping the residues at two
+            positions - DEFAULT: 1. These are made in addition to ``num_candidates``. A swap does not
+            change the composition of the sequence, so it changes properties that depend on the order
+            of the residues (for example kappa, SCD, SHD or a linear profile) without changing properties
+            that only depend on the composition (for example FCR, NCPR or hydrophobicity). In tests on
+            25 problems, 1 solved more runs than 0 (1431 against 1323 of 1500) in fewer iterations. 2
+            solved more of the hardest problems (1459 runs) and evaluated about 15% more sequences.
+            Use 0 to not make these candidates. They are not made if ``aa_fraction_ranges`` fixes the
+            composition completely, because every mutation is a swap then.
+        enable_guided_candidates : bool
+            Choose two of the candidates of an iteration with a model of the properties instead of at
+            random - DEFAULT: True. The model is a linear fit of the value of each property against the
+            number of each amino acid in the sequence, fitted to the sequences that were already
+            evaluated in the run (no extra sequences are evaluated for it). It predicts how every
+            substitution changes every property. One candidate gets a substitution that is predicted
+            to bring the sequence closer to the targets, and one gets several. They take the place of
+            one point mutation and one multi-mutation, so the number of candidates stays the same. The
+            model only uses the numbers that the properties return, so it works for any property. A
+            property that does not follow from the composition (for example kappa) is not predicted,
+            and if no substitution is predicted to help, the two candidates are swaps of two positions.
+            In tests on 29 problems this lowered the number of iterations for 21 of them (for most of
+            those to between a half and a thirtieth) and raised it for none, and more runs reached
+            their tolerances (1730 against 1671 of 1740). Two things to know about it. It adds 0.03 to
+            0.15 ms to an iteration (more with more properties), so a run that uses all of its
+            iterations with properties that are quick to calculate takes longer: about a quarter
+            longer with four such properties, and between 4% and 48% longer in tests. If numba is
+            installed, the substitutions are chosen with compiled code, which gives the same
+            sequences and takes back a tenth to a half of that extra time. And a sequence
+            needs fewer mutations to reach the targets, so it stays closer to the sequence that the
+            run started from: the sequences of different runs use somewhat fewer different amino
+            acids (14.9 against 16.0 on average in those tests), and runs that start from the same
+            starting sequence are more alike. Use False to make every candidate at random. Not used
+            if ``aa_fraction_ranges`` fixes the composition completely.
         min_mutations : int
             Minimum number of mutations for multi-mutation candidates
         max_mutations : int
@@ -259,9 +330,15 @@ class SequenceOptimizer:
         max_scale : float
             Maximum allowed property scale
         stagnation_improvement_threshold : float
-            Minimum improvement threshold to avoid stagnation detection
+            Minimum improvement threshold to avoid stagnation detection. This is
+            not used by the optimizer at the moment (stagnation is detected by
+            counting iterations without an improvement, see ``stagnation_threshold``).
         improvement_trend_threshold : float
-            Threshold for detecting property improvement trends
+            Threshold for detecting property improvement trends. During stagnation
+            recovery, a property whose relative error trend is at or above this value
+            (not improving) can be boosted. The trend is the change of the error of the
+            property per iteration since the optimizer last improved, relative to the
+            error at that time - DEFAULT: -0.0001
         stagnation_boost_factor : float
             Factor to boost properties during stagnation recovery
         enforce_raw_monotonicity : bool
@@ -283,20 +360,27 @@ class SequenceOptimizer:
             If True, blend recomputed normalization factors with the existing
             ones after a successful emergency diversity injection.
         seed : int, optional
-            Seed for ``random`` and ``numpy.random``. Two runs with the same
-            ``seed`` and identical inputs will produce the same trajectory and
+            Seed for the optimizer's own random number generator, which is used for
+            every random choice the optimizer makes (the global ``random`` and
+            ``numpy.random`` generators are not seeded). If no seed is given, the
+            global ``random`` generator is used instead. Two optimizers with
+            the same ``seed`` and identical inputs will produce the same trajectory and
             output sequence (assuming external libraries used by properties
             also respect or ignore RNG state).
         max_cache_size : int
             Maximum number of sequences retained in the property-evaluation
-            cache. Both the cache and the sequence-id map share this bound
-            using LRU eviction.
+            cache. Both the cache and the sequence-id map share this bound.
+            When the cache is full, the sequences that were added first are
+            removed first.
         elite_pool_size : int
-            Number of elite sequences (ranked by unsatisfied raw-error sum,
-            which is scale-invariant) kept as parents for mutation. Default 1
+            Number of elite sequences (ranked by the sum of the errors of the
+            properties that are not within tolerance, on the scale of each
+            property) kept as parents for mutation. Default 1
             reproduces the original single-best behavior. Larger pools
-            (e.g. 3-5) help on multi-objective tasks by maintaining
-            structurally diverse strong seeds. No extra property evaluations
+            divide the iterations between several parents, and the members of
+            the pool tend to be within a few mutations of each other. In tests
+            on 25 problems, pools of 3 and 5 made optimization slower, so 1 is
+            recommended. No extra property evaluations
             are performed; the pool is updated from the candidates already
             evaluated each iteration.
         parent_selection : str
@@ -322,10 +406,12 @@ class SequenceOptimizer:
             configured range. Per-AA bounds for unlisted residues are
             unconstrained. Shuffling preserves composition and is unaffected.
             Bounds are enforced as integer counts derived from
-            ``target_length``. Scalar targets are treated as
-            ``(value, value)`` before count conversion, so when
+            ``target_length``. A ``(low, high)`` range allows the counts
+            that keep the fraction inside of the range. Scalar targets are
+            treated as ``(value, value)`` before count conversion, so when
             ``value * target_length`` is non-integral they become the
-            tightest feasible count window around that target.
+            tightest feasible count window around that target (the same is
+            done for a range that no count fits inside of).
         fixed_positions : dict or iterable of int, optional
             Sequence positions that must be held constant for the entire
             run. Two forms are accepted:
@@ -356,14 +442,32 @@ class SequenceOptimizer:
             checked for feasibility up front.
 
             Note that enabling ``fixed_positions`` routes mutation through
-            pure-Python primitives rather than the Cython ones. Those honor
-            ``seed`` (the Cython path uses C ``rand()``, which does not), so
-            runs are more reproducible but somewhat slower.
+            pure-Python primitives rather than the Cython ones, so runs are
+            somewhat slower. Both honor ``seed``.
         debugging : bool
             Enable extra logging for debugging
         update_interval : int
             Update progress bar every N iterations
         """
+        # Check values that would otherwise make the optimizer fail, or do nothing, during a run.
+        if num_candidates < 2:
+            raise ValueError(
+                f"num_candidates must be at least 2, got {num_candidates}. The first candidate is always "
+                f"the current sequence, so at least one more is needed to change the sequence."
+            )
+        if num_swap_candidates < 0:
+            raise ValueError(
+                f"num_swap_candidates can not be below 0, got {num_swap_candidates}. "
+                f"Use 0 to not make candidates that swap the residues at two positions."
+            )
+        if shuffle_frequency < 1:
+            raise ValueError(
+                f"shuffle_frequency must be at least 1, got {shuffle_frequency}. "
+                f"Use enable_shuffling=False to turn shuffling off."
+            )
+        if mutation_ratio < 1:
+            raise ValueError(f"mutation_ratio must be at least 1, got {mutation_ratio}.")
+
         self.target_length = target_length
         self.max_iterations = max_iterations
         self.verbose = verbose
@@ -383,6 +487,8 @@ class SequenceOptimizer:
         # Mutation parameters
         self.num_candidates = num_candidates
         self.num_starting_candidates = num_starting_candidates
+        self.num_swap_candidates = num_swap_candidates
+        self.enable_guided_candidates = enable_guided_candidates
         self.min_mutations = min_mutations
         self.max_mutations = max_mutations
         self.mutation_ratio = mutation_ratio
@@ -453,13 +559,21 @@ class SequenceOptimizer:
         # changes in property_scales / normalization_factors during a run.
         self.best_raw_error_history: deque = deque(maxlen=self.error_history_size)
         
-        # Dynamic normalization based on initial sequence
+        # Normalization of the property errors, so that properties with different units can be compared.
+        # The scale of a property is its tolerance, or how much one mutation changes it if it has no tolerance.
         self.initial_property_errors: Dict[str, float] = {}
+        self.property_error_scales: Dict[str, float] = {}
         self.normalization_factors: Dict[str, float] = {}
         # Whether _calculate_initial_normalization has populated
         # normalization_factors yet. Reset whenever the property set or seed
         # changes so that run() can decide whether to (re)compute.
         self._normalization_initialized: bool = False
+        # Whether the normalization factors were calculated by run() (and not set
+        # some other way). Those are calculated again if run() is used again.
+        self._normalization_from_run: bool = False
+        # Whether run() was already used. If it is used again, everything that
+        # changed during the previous run is reset first (see _reset_run_state).
+        self._has_run: bool = False
         
         # Optimization state
         self.best_sequence: str = ""
@@ -470,6 +584,10 @@ class SequenceOptimizer:
         # Track consecutive stagnation recoveries without improvement.
         # Used to trigger emergency diversity injection.
         self._consecutive_stagnation_recoveries: int = 0
+        # The raw error of each property when the optimizer last improved (or last
+        # recovered from stagnation). Stagnation recovery compares the current errors
+        # to these to find the properties that are not improving.
+        self._stagnation_start_errors: Dict[str, float] = {}
         
         # Global-best tracking: the absolute best sequence seen during the
         # entire run. Meeting every stopping tolerance takes priority over
@@ -494,6 +612,21 @@ class SequenceOptimizer:
         # Current best sequence property info cache (updated when best_sequence changes)
         self._best_sequence_property_info: Optional[Dict[str, Dict[str, float]]] = None
 
+        # The worker processes that calculate properties during a run with num_processes above 1
+        # (see run and _calculate_raw_values). None when a run does not use worker processes.
+        self._property_workers: Optional[optimizer_many_runs.PropertyWorkers] = None
+
+        # The model of the properties that the guided candidates are chosen with (see
+        # _guided_candidates). It is made by run(), and is None when guided candidates are not made.
+        self._guided_model: Optional[optimizer_guidance.CompositionModel] = None
+        # for every property, where the number that the model uses is found in the raw values of a sequence
+        self._guided_value_keys: List[Tuple[str, str]] = []
+        self._guided_tolerances: List[float] = []
+        # the sequence that the candidates of this iteration were made from, with its numbers for the model
+        self._guided_parent: Optional[Tuple[str, List[float]]] = None
+        # the candidates of this iteration
+        self._candidates_of_iteration: set = set()
+
         # debugging flag
         self.debugging = debugging
 
@@ -502,6 +635,8 @@ class SequenceOptimizer:
         # store aa list for faster mutation functions (single source of truth:
         # the amino_acids data module)
         self.aa_list = list(amino_acids.amino_acid_dat.keys())
+        # the position of each amino acid in aa_list
+        self._aa_index: Dict[str, int] = {aa: i for i, aa in enumerate(self.aa_list)}
         self.aa_list_without: Dict[str, List[str]] = {}  # Cache filtered AA lists
         for aa in self.aa_list:
             self.aa_list_without[aa] = [x for x in self.aa_list if x != aa]
@@ -556,9 +691,9 @@ class SequenceOptimizer:
         self._configure_logging()
 
     def _evict_cache_to_size(self) -> None:
-        """Centralized LRU-style eviction for both the sequence-id map and the
-        raw property cache. Evicts oldest entries until both are under the
-        configured ``max_cache_size``.
+        """Centralized eviction for both the sequence-id map and the
+        raw property cache. Evicts oldest entries (the ones that were added
+        first) until both are under the configured ``max_cache_size``.
         """
         target = self.max_cache_size
         # Evict from the id map first; cascade to the raw cache.
@@ -598,10 +733,10 @@ class SequenceOptimizer:
         """Set the initial sequence for optimization.
         
         The sequence is validated and stored. Normalization factors are
-        computed at the start of ``run()`` using diverse reference sequences
-        rather than the starting sequence itself, which avoids pathological
-        normalization when the starting sequence has unbalanced property
-        errors.
+        computed at the start of ``run()`` from the scale of each property
+        (its tolerance, or how much a mutation of this sequence changes it).
+        They do not depend on how close this sequence already is to each
+        target, so a property that starts near its target is not over-protected.
 
         When ``fixed_positions`` was given as bare indices, the residues at
         those indices are read from this sequence. When it was given as a
@@ -708,8 +843,14 @@ class SequenceOptimizer:
         *args : Any
             Positional arguments for the property constructor
         tolerance : float, optional
-            Error tolerance for this property. If raw_error <= tolerance, 
+            Error tolerance for this property, in the units of the property (an
+            absolute error, not a percentage). If raw_error <= tolerance, 
             the property is considered satisfied and won't contribute to total error.
+            The tolerance is also the scale that the error of this property is
+            measured on when it is compared to other properties: being two
+            tolerances away from the target counts the same for every property.
+            A property without a tolerance uses how much one mutation typically
+            changes it as its scale.
             Default: 0.0. NOTE: with the default ``tolerance=0.0``, a property
             is only considered "satisfied" when ``|raw_error| < 1e-8`` (a tiny
             numerical epsilon). For floating-point property values this is
@@ -717,6 +858,14 @@ class SequenceOptimizer:
             real-valued targets such as hydropathy or Rg.
         **kwargs : Any
             Keyword arguments for the property constructor
+
+        Notes
+        -----
+        The same property class can be added more than once (unless the class sets
+        ``multi_target = False``). For example, FCR can be added with
+        ``constraint_type='minimum'`` and again with ``constraint_type='maximum'``
+        to keep FCR in a range. Each additional property of the same class is
+        tracked with a number added to its name (``FCR``, ``FCR_2``, ...).
         """
         prop = property_class(*args, **kwargs)
         
@@ -747,6 +896,8 @@ class SequenceOptimizer:
         prop_name = prop.tracking_property_name
         if prop_name in self._property_names:
             if prop.multi_target==False:
+                # this property can only be added once, so don't keep the one we just added.
+                self.properties.pop()
                 raise ValueError(f"Property {prop_name} already added.")
             else:
                 # count number of properties with this name
@@ -760,6 +911,8 @@ class SequenceOptimizer:
         
         # Clear cache when new properties are added since cached values may not include the new property
         self._clear_evaluation_cache()
+        # the model of the properties of a previous run does not have the new property (run() makes a new one)
+        self._guided_model = None
         # Adding a property invalidates any previously computed normalization.
         self._normalization_initialized = False
         
@@ -828,10 +981,15 @@ class SequenceOptimizer:
         total_error = sum(weighted_errors)
         return total_error, property_info
 
-    def _evaluate_sequence(self, sequence: Union[str, List[str]], use_cache: bool = True) -> Union[Tuple[float, Dict[str, Dict[str, float]]], List[Tuple[float, Dict[str, Dict[str, float]]]]]:
-        """Evaluate sequence(s) and return error and property info."""
+    def _evaluate_sequence(self, sequence: Union[str, List[str]], use_cache: bool = True,
+                           precalculated: Optional[List[Dict[str, Dict[str, Any]]]] = None) -> Union[Tuple[float, Dict[str, Dict[str, float]]], List[Tuple[float, Dict[str, Dict[str, float]]]]]:
+        """
+        Evaluate sequence(s) and return error and property info.
+
+        ``precalculated`` is only used for a list of sequences (see _evaluate_sequences_batch).
+        """
         if isinstance(sequence, list):
-            return self._evaluate_sequences_batch(sequence, use_cache=use_cache)
+            return self._evaluate_sequences_batch(sequence, use_cache=use_cache, precalculated=precalculated)
         
         raw_cache_key = self._get_sequence_id(sequence)
         
@@ -844,7 +1002,12 @@ class SequenceOptimizer:
             
             for prop in self.properties:
                 prop_name = prop.tracking_property_name
-                raw_value, raw_error = prop.calculate(protein)
+                if prop.calculate_in_batch:
+                    # the same calculation as for a list of sequences, so that the values of a
+                    # sequence do not depend on whether it was evaluated alone or in a list.
+                    raw_value, raw_error = prop.calculate_batch([protein])[0]
+                else:
+                    raw_value, raw_error = prop.calculate(protein)
                 cached_raw_values[prop_name] = {
                     'raw_value': raw_value,
                     'raw_error': raw_error,
@@ -862,8 +1025,15 @@ class SequenceOptimizer:
         # Use shared assembly function
         return self._assemble_property_info(cached_raw_values)
 
-    def _evaluate_sequences_batch(self, sequences: List[str], use_cache: bool = True) -> List[Tuple[float, Dict[str, Dict[str, float]]]]:
-        """Evaluate multiple sequences in batch for improved performance."""
+    def _evaluate_sequences_batch(self, sequences: List[str], use_cache: bool = True,
+                                  precalculated: Optional[List[Dict[str, Dict[str, Any]]]] = None) -> List[Tuple[float, Dict[str, Dict[str, float]]]]:
+        """
+        Evaluate multiple sequences in batch for improved performance.
+
+        ``precalculated`` is used when several sequences are made at the same time (see run).
+        It holds the raw values of the sequences that are not in the cache, in the order of
+        _uncached_sequences, so that they are not calculated here.
+        """
         if not sequences:
             return []
         
@@ -883,46 +1053,27 @@ class SequenceOptimizer:
                 uncached_indices.append(i)
                 self._cache_misses += 1
         
-        # ... existing property calculation code ...
+        # the raw values of the sequences that are not in the cache
         uncached_raw_values = {}
         if uncached_sequences:
-            proteins = [sparrow.Protein(seq) for seq in uncached_sequences]
-            
-            for prop in self.properties:
-                prop_name = prop.tracking_property_name
-                
-                if prop.calculate_in_batch:
-                    batch_results = prop.calculate_batch(proteins)
-                    for i, (raw_value, raw_error) in enumerate(batch_results):
-                        seq_idx = uncached_indices[i]
-                        if seq_idx not in uncached_raw_values:
-                            uncached_raw_values[seq_idx] = {}
-                        uncached_raw_values[seq_idx][prop_name] = {
-                            'raw_value': raw_value,
-                            'raw_error': raw_error,
-                            'target_value': prop.target_value,
-                            'tolerance': getattr(prop, '_tolerance', 0.0)
-                        }
-                else:
-                    for i, protein in enumerate(proteins):
-                        seq_idx = uncached_indices[i]
-                        raw_value, raw_error = prop.calculate(protein)
-                        if seq_idx not in uncached_raw_values:
-                            uncached_raw_values[seq_idx] = {}
-                        uncached_raw_values[seq_idx][prop_name] = {
-                            'raw_value': raw_value,
-                            'raw_error': raw_error,
-                            'target_value': prop.target_value,
-                            'tolerance': getattr(prop, '_tolerance', 0.0)
-                        }
-            
+            if precalculated is None:
+                precalculated = self._calculate_raw_values(uncached_sequences)
+            elif len(precalculated) != len(uncached_sequences):
+                raise RuntimeError(f"Got the values of {len(precalculated)} sequences for {len(uncached_sequences)} sequences that are not in the cache.")
+            uncached_raw_values = dict(zip(uncached_indices, precalculated))
+
             if use_cache:
                 for i, seq_idx in enumerate(uncached_indices):
                     seq_id = sequence_ids[seq_idx]
                     self._raw_property_cache[seq_id] = uncached_raw_values[seq_idx]
                 if len(self._raw_property_cache) > self.max_cache_size:
                     self._evict_cache_to_size()
-        
+                # the sequences that were calculated are used for the model that the guided candidates are chosen with
+                if self._guided_model is not None:
+                    self._queue_for_guided_model(
+                        uncached_sequences, [uncached_raw_values[seq_idx] for seq_idx in uncached_indices]
+                    )
+
         results = []
         for i in range(len(sequences)):
             if i in cached_results:
@@ -935,10 +1086,73 @@ class SequenceOptimizer:
         
         return results
     
+    def _uncached_sequences(self, sequences: List[str]) -> List[str]:
+        """
+        The sequences that _evaluate_sequences_batch would calculate, because they are not
+        in the cache (in the same order, and more than once if a sequence is there more than once).
+        """
+        sequence_ids = [self._get_sequence_id(seq) for seq in sequences]
+        return [seq for seq, seq_id in zip(sequences, sequence_ids) if seq_id not in self._raw_property_cache]
+
+    def _calculate_raw_values(self, sequences: List[str]) -> List[Dict[str, Dict[str, Any]]]:
+        """
+        Calculate every property for each sequence, without using the cache.
+
+        Parameters
+        ----------
+        sequences : list of str
+            The sequences
+
+        Returns
+        -------
+        list of dict
+            For each sequence, the raw value, raw error, target value and tolerance of
+            every property (by its tracking name), as they are kept in the evaluation cache
+        """
+        proteins = [sparrow.Protein(seq) for seq in sequences]
+        results_of_properties = [None] * len(self.properties)
+        # The worker processes of a run (see run) can calculate the properties that are calculated
+        # one sequence at a time. They get the sequences first, so that they calculate while this
+        # process calculates the other properties.
+        workers = self._property_workers
+        sent_to_workers = workers is not None and workers.send(sequences)
+        for index, prop in enumerate(self.properties):
+            if prop.calculate_in_batch:
+                results_of_properties[index] = prop.calculate_batch(proteins)
+            elif workers is None:
+                results_of_properties[index] = [prop.calculate(protein) for protein in proteins]
+        if workers is not None:
+            one_at_a_time = [index for index, prop in enumerate(self.properties) if not prop.calculate_in_batch]
+            if sent_to_workers:
+                results_of_workers = workers.receive()
+            else:
+                # the worker processes do not calculate this step (they are not ready, or would not make it faster)
+                results_of_workers = workers.calculate_here([self.properties[index] for index in one_at_a_time], proteins)
+            for index, property_results in zip(one_at_a_time, results_of_workers):
+                results_of_properties[index] = property_results
+
+        raw_values = [{} for _ in sequences]
+        for prop, property_results in zip(self.properties, results_of_properties):
+            prop_name = prop.tracking_property_name
+            target_value = prop.target_value
+            tolerance = getattr(prop, '_tolerance', 0.0)
+            for sequence_values, (raw_value, raw_error) in zip(raw_values, property_results):
+                sequence_values[prop_name] = {
+                    'raw_value': raw_value,
+                    'raw_error': raw_error,
+                    'target_value': target_value,
+                    'tolerance': tolerance
+                }
+        return raw_values
+
     def _get_best_sequence_property_info(self) -> Dict[str, Dict[str, float]]:
         """
         Get property info for the current best sequence (cached).
         Now caches by sequence ID to avoid re-evaluation.
+
+        The info is assembled again after the scales or the normalization changed.
+        ``best_error`` is updated at the same time, because it is the weighted error
+        of the same sequence and depends on the same scales.
         """
         # Get sequence ID (consistent for same sequence content)
         current_seq_id = self._get_sequence_id(self.best_sequence)
@@ -950,7 +1164,7 @@ class SequenceOptimizer:
             return self._best_sequence_property_info
         
         # Evaluate and cache
-        _, self._best_sequence_property_info = self._evaluate_sequence(self.best_sequence)
+        self.best_error, self._best_sequence_property_info = self._evaluate_sequence(self.best_sequence)
         self._best_sequence_property_info_cache_id = current_seq_id
         return self._best_sequence_property_info
 
@@ -975,10 +1189,116 @@ class SequenceOptimizer:
             _, prop_info = self._evaluate_sequence(new_sequence)
             self._record_global_best(new_sequence, prop_info)
     
+    def _estimate_mutation_steps(self, sequence: str) -> Dict[str, float]:
+        """
+        Estimate how much a single mutation changes each property.
+
+        The sequence is mutated at one position MUTANTS_FOR_PROPERTY_STEP times, using the same
+        kind of mutation that is used during optimization. The step of a property is the median
+        change over the mutants that changed the property (rounding differences are not changes).
+
+        Parameters
+        ----------
+        sequence : str
+            The sequence to mutate
+
+        Returns
+        -------
+        dict
+            The step of each property (by its tracking name). The step is 0.0 for a
+            property that none of the mutations changed.
+        """
+        if self._composition_fully_constrained:
+            mutants = [self._swap_positions_mutation(sequence, 1) for _ in range(MUTANTS_FOR_PROPERTY_STEP)]
+        elif self._aa_count_bounds is not None:
+            mutants = [self._constrained_point_mutation(sequence) for _ in range(MUTANTS_FOR_PROPERTY_STEP)]
+        elif self._fixed_map:
+            mutants = [self._fixed_point_mutation(sequence) for _ in range(MUTANTS_FOR_PROPERTY_STEP)]
+        else:
+            mutants = [make_point_mutation(sequence, seed=self._rng.getrandbits(64)) for _ in range(MUTANTS_FOR_PROPERTY_STEP)]
+
+        _, sequence_info = self._evaluate_sequence(sequence)
+        mutant_results = self._evaluate_sequence(mutants)
+        steps = {}
+        for prop_name in self._property_names:
+            changes = []
+            for _, mutant_info in mutant_results:
+                # the value of a linear profile is its mean, which can stay the same when the profile changes.
+                change = max(abs(mutant_info[prop_name]['raw_value'] - sequence_info[prop_name]['raw_value']),
+                             abs(mutant_info[prop_name]['raw_error'] - sequence_info[prop_name]['raw_error']))
+                if change > 0:
+                    changes.append(change)
+            # A mutation that does not change a property can still change the last digits of its
+            # value (see ROUNDING_ERROR_FRACTION). Without this, the step of a property that most
+            # mutations do not change would be the size of a rounding difference.
+            if changes:
+                largest_change = max(changes)
+                changes = [change for change in changes if change > largest_change * ROUNDING_ERROR_FRACTION]
+            steps[prop_name] = float(np.median(changes)) if changes else 0.0
+        return steps
+
+    def _calculate_property_error_scales(self, sequence: str) -> Dict[str, float]:
+        """
+        Calculate the scale of the error of each property, which is what its raw error
+        is divided by so that properties with different units can be compared.
+
+        The scale of a property is its tolerance. A property that was added without a
+        tolerance uses how much one mutation of the sequence typically changes it (see
+        _estimate_mutation_steps). If no mutation changed the property, how far the
+        sequence is from the target of the property is used.
+
+        Parameters
+        ----------
+        sequence : str
+            The sequence that is mutated to estimate the scale of properties without a tolerance
+
+        Returns
+        -------
+        dict
+            The scale of each property (by its tracking name)
+        """
+        # mutation steps are only needed for properties without a tolerance
+        if any(getattr(prop, '_tolerance', 0.0) <= 0 for prop in self.properties):
+            mutation_steps = self._estimate_mutation_steps(sequence)
+            _, sequence_info = self._evaluate_sequence(sequence)
+        else:
+            mutation_steps = {}
+            sequence_info = {}
+
+        scales = {}
+        for prop in self.properties:
+            prop_name = prop.tracking_property_name
+            scale = getattr(prop, '_tolerance', 0.0)
+            if scale <= 0:
+                scale = mutation_steps.get(prop_name, 0.0)
+            if scale <= 0:
+                # no mutation changed the property (use small minimum to avoid division by zero)
+                scale = max(sequence_info[prop_name]['raw_error'], 1e-6)
+            scales[prop_name] = scale
+        return scales
+
+    @staticmethod
+    def _normalization_factors_from_scales(scales: Dict[str, float]) -> Dict[str, float]:
+        """
+        Calculate the normalization factor of each property from the scales of the properties.
+
+        The normalized error of a property (its raw error multiplied by its factor) is
+        NORMALIZED_ERROR_AT_SCALE when the raw error is as large as the scale of the
+        property. Properties with a larger scale get smaller factors (scaled down), and
+        properties with a smaller scale get larger factors. The factor of a property only
+        depends on its own scale, so it does not change if another property is measured
+        in different units.
+        """
+        return {prop_name: NORMALIZED_ERROR_AT_SCALE / scale for prop_name, scale in scales.items()}
+
     def _calculate_initial_normalization(self, initial_sequence: str) -> None:
         """
-        Calculate dynamic normalization factors based on initial sequence errors.
-        This balances properties based on their initial distance from targets.
+        Calculate the normalization factors that let properties with different units be compared.
+
+        Every property is given a scale (see _calculate_property_error_scales), and its
+        error is divided by that scale. The factors do not depend on how far the initial
+        sequence is from each target, so a property that happens to start close to its
+        target does not get a large factor.
         """
         protein = sparrow.Protein(initial_sequence)
         initial_errors = []
@@ -995,27 +1315,18 @@ class SequenceOptimizer:
         
         # Calculate normalization factors
         if len(initial_errors) > 1:
-            # Use the geometric mean of initial errors as reference scale
-            # This provides a balanced reference point across all properties
-            reference_error = np.exp(np.mean(np.log(initial_errors)))
+            self.property_error_scales = self._calculate_property_error_scales(initial_sequence)
+            normalization_factors = self._normalization_factors_from_scales(self.property_error_scales)
             
             for prop in self.properties:
                 prop_name = prop.tracking_property_name
-                initial_error = self.initial_property_errors[prop_name]
-                
-                # Normalization factor scales errors to the reference level
-                # Properties with larger initial errors get smaller factors (scaled down)
-                # Properties with smaller initial errors get larger factors (scaled up)
-                normalization_factor = reference_error / initial_error
-                
-                # Apply reasonable bounds to prevent extreme scaling
-                normalization_factor = np.clip(normalization_factor, 0.1, 10.0) 
+                normalization_factor = normalization_factors[prop_name]
                 
                 self.normalization_factors[prop_name] = normalization_factor
                 
                 if self.debugging:
-                    self.logger.info(f"  {prop_name}: initial_error={initial_error:.4f}, "
-                                   f"norm_factor={normalization_factor:.3f}")
+                    self.logger.info(f"  {prop_name}: initial_error={self.initial_property_errors[prop_name]:.4f}, "
+                                   f"scale={self.property_error_scales[prop_name]:.4g}, norm_factor={normalization_factor:.3f}")
         else:
             # Single property - no normalization needed
             for prop in self.properties:
@@ -1029,38 +1340,37 @@ class SequenceOptimizer:
         with the existing factors.
         
         Used after emergency diversity injection so that normalization adapts
-        to the new sequence regime instead of carrying forward potentially
-        misleading factors from the prior seed (#12).
+        to the new sequence regime (#12). The scale of a property with a
+        tolerance does not depend on the sequence, so only the factors of
+        properties without a tolerance can change.
         
         Parameters
         ----------
         blend : float
             Weight on the freshly computed factors. ``new = blend*fresh + (1-blend)*old``.
         """
-        if not self.properties:
+        if len(self.properties) <= 1:
             return
-        protein = sparrow.Protein(self.best_sequence)
-        fresh_initial_errors: Dict[str, float] = {}
-        for prop in self.properties:
-            _, raw_error = prop.calculate(protein)
-            fresh_initial_errors[prop.tracking_property_name] = max(raw_error, 1e-6)
-        if len(fresh_initial_errors) <= 1:
-            return
-        reference_error = float(np.exp(np.mean(np.log(list(fresh_initial_errors.values())))))
+        fresh_factors = self._normalization_factors_from_scales(
+            self._calculate_property_error_scales(self.best_sequence))
         for prop in self.properties:
             name = prop.tracking_property_name
-            fresh_factor = float(np.clip(reference_error / fresh_initial_errors[name], 0.1, 10.0))
             old_factor = self.normalization_factors.get(name, 1.0)
-            blended = blend * fresh_factor + (1.0 - blend) * old_factor
-            self.normalization_factors[name] = float(np.clip(blended, 0.1, 10.0))
+            self.normalization_factors[name] = float(blend * fresh_factors[name] + (1.0 - blend) * old_factor)
         # Invalidate any cached weighted property info since normalization changed.
         self._best_sequence_property_info = None
         if hasattr(self, '_best_sequence_property_info_cache_id'):
             delattr(self, '_best_sequence_property_info_cache_id')
+        # The checkpoint was ranked with the old factors, so rank it again with the
+        # new ones. Otherwise it could not be compared to the sequences that come next.
+        if self._global_best_sequence is not None:
+            _, global_best_info = self._evaluate_sequence(self._global_best_sequence)
+            self._global_best_rank = self._checkpoint_rank(global_best_info)
+            self._global_best_raw_error = self._global_best_rank[1]
         if self.debugging:
             self.logger.info(
                 "   🔁 Blended normalization with new emergency seed: "
-                + ", ".join(f"{n}={self.normalization_factors[n]:.3f}" for n in fresh_initial_errors)
+                + ", ".join(f"{n}={self.normalization_factors[n]:.3f}" for n in fresh_factors)
             )
     
     def _update_property_scaling(self, property_info: Dict[str, Dict[str, float]]) -> None:
@@ -1104,7 +1414,9 @@ class SequenceOptimizer:
                 # at very different scales are comparable (#10).
                 window_mean = max(abs(_ym), 1e-8)
                 relative_trend = recent_trend / window_mean
-                stagnation_score = max(0, -relative_trend)  # Negative slope = improvement
+                # A positive slope means that the error is going up. A property that is
+                # improving (negative slope) does not get a higher scale.
+                stagnation_score = max(0, relative_trend)
             else:
                 stagnation_score = 1.0
             
@@ -1171,11 +1483,62 @@ class SequenceOptimizer:
             for info in property_info.values()
         )
 
+    def _weighted_scaled_sum(self, property_info: Dict[str, Dict[str, Any]],
+                             unsatisfied_only: bool = True) -> float:
+        """Sum of ``raw_error * weight`` across properties, with every raw error on the scale of its property.
+
+        The raw errors of properties with different units (FCR, SCD, radius of gyration, ...)
+        can not be added up as they are, because the property with the largest numbers would
+        decide the sum. Each raw error is multiplied by the normalization factor of its
+        property first (see _calculate_initial_normalization). The current factors are used,
+        not the ones in ``property_info``, so the sums of sequences that were evaluated at
+        different times can be compared. The adaptive ``property_scales`` are not used.
+        """
+        factors = self.normalization_factors
+        if unsatisfied_only:
+            return sum(
+                info['raw_error'] * info.get('weight', 1.0) * factors.get(prop_name, 1.0)
+                for prop_name, info in property_info.items()
+                if not info.get('within_tolerance', False)
+            )
+        return sum(
+            info['raw_error'] * info.get('weight', 1.0) * factors.get(prop_name, 1.0)
+            for prop_name, info in property_info.items()
+        )
+
+    def _candidate_closest_to_targets_by_rank(self, results: List[Tuple[float, Dict[str, Dict[str, Any]]]]) -> int:
+        """
+        Find the sequence that is closest to the targets without adding up the errors of
+        different properties, which can not be done before the properties have a scale.
+
+        The sequences are ranked by their raw error for each property (0 for the lowest
+        error), and the sequence with the lowest sum of ranks is chosen. A rank does not
+        depend on the units of the property.
+
+        Parameters
+        ----------
+        results : list of tuples
+            The (weighted error, property info) of each sequence, as returned by _evaluate_sequence
+
+        Returns
+        -------
+        int
+            The index of the sequence that was chosen
+        """
+        if len(results) == 1:
+            return 0
+        rank_sums = [0] * len(results)
+        for prop_name in self._property_names:
+            order = sorted(range(len(results)), key=lambda i: results[i][1][prop_name]['raw_error'])
+            for rank, i in enumerate(order):
+                rank_sums[i] += rank
+        return min(range(len(results)), key=lambda i: rank_sums[i])
+
     def _checkpoint_rank(self, property_info: Dict[str, Dict[str, Any]]) -> Tuple[bool, float]:
-        """Prefer meeting all tolerances, then minimize total weighted raw error."""
+        """Prefer meeting all tolerances, then minimize total weighted error (on the scale of each property)."""
         return (
             not self._all_properties_within_tolerance(property_info),
-            self._weighted_raw_sum(property_info, unsatisfied_only=False),
+            self._weighted_scaled_sum(property_info, unsatisfied_only=False),
         )
 
     def _record_global_best(self, sequence: str, property_info: Dict[str, Dict[str, Any]]) -> None:
@@ -1597,12 +1960,14 @@ class SequenceOptimizer:
             (group target/bound on the SUM of those AAs), e.g.
             ``('W','F','Y'): 0.05`` or ``'WFY': (0.05, 0.15)``.
         
-        AAs not constrained per-letter get ``(0, target_length)``. Min counts
-        are ``floor(low*L)``; max counts are ``ceil(high*L)``. Scalar targets
-        are treated as ``(value, value)`` before integer conversion, which
-        yields the tightest feasible count window when an exact count is not
-        representable. Raises if the per-AA totals or any group is
-        structurally infeasible.
+        AAs not constrained per-letter get ``(0, target_length)``. For a
+        ``(low, high)`` range, min counts are ``ceil(low*L)`` and max counts
+        are ``floor(high*L)``, so the fraction stays inside of the range.
+        Scalar targets are treated as ``(value, value)`` before integer
+        conversion. If no count is inside of the range (as for a scalar target
+        that is not a whole number of residues), the tightest feasible count
+        window around it is used: ``floor(low*L)`` to ``ceil(high*L)``. Raises
+        if the per-AA totals or any group is structurally infeasible.
         
         Returns
         -------
@@ -1652,8 +2017,20 @@ class SequenceOptimizer:
                     f"aa_fraction_ranges[{key!r}]=({low}, {high}) must satisfy "
                     f"0 <= low <= high <= 1"
                 )
-            min_count = int(math.floor(low * L))
-            max_count = min(int(math.ceil(high * L)), L)
+            # Convert the fractions to numbers of residues. The products are rounded to 9
+            # decimal places first so that floating point error does not change the counts
+            # (0.07 * 100 is 7.000000000000001, which would give a maximum count of 8).
+            low_count = round(low * L, 9)
+            high_count = round(high * L, 9)
+            # Use the counts that keep the fraction inside of the range.
+            min_count = int(math.ceil(low_count))
+            max_count = min(int(math.floor(high_count)), L)
+            if min_count > max_count:
+                # No count is inside of the range. This is always the case for a single
+                # target fraction that is not a whole number of residues. Use the
+                # tightest count window around the range.
+                min_count = int(math.floor(low_count))
+                max_count = min(int(math.ceil(high_count)), L)
             if len(members) == 1:
                 aa = members[0]
                 if aa in per_aa:
@@ -1893,9 +2270,14 @@ class SequenceOptimizer:
             ]
             if not removable:
                 break
-            self._rng.shuffle(removable)
             chosen_pair: Optional[Tuple[str, str]] = None
-            for old_aa in removable:
+            while removable:
+                # Choose the residue to replace in proportion to how many positions have
+                # it, so that every position that can be mutated is as likely to be chosen
+                # as any other (as it is without constraints). Choosing between residues
+                # with equal chance would mutate a position that has a rare residue much
+                # more often than a position that has a common one.
+                old_aa = self._rng.choices(removable, weights=[len(aa_positions[aa]) for aa in removable])[0]
                 # Per-AA-feasible acceptors.
                 acceptors = [
                     a for a in aa_list
@@ -1905,6 +2287,8 @@ class SequenceOptimizer:
                 if acceptors:
                     chosen_pair = (old_aa, self._rng.choice(acceptors))
                     break
+                # nothing can replace this residue, so choose between the other residues
+                removable.remove(old_aa)
             if chosen_pair is None:
                 break
             old_aa, new_aa = chosen_pair
@@ -1982,6 +2366,15 @@ class SequenceOptimizer:
         the multi-mutation size distribution adapts to favor larger mutations
         as stagnation deepens. This widens the search radius without changing
         acceptance criteria, so it cannot degrade convergence.
+
+        The first ``num_candidates`` candidates are the current sequence, point
+        mutations, multi-mutations and (on shuffle iterations) shuffled sequences.
+        They are followed by ``num_swap_candidates`` candidates that swap the
+        residues at two positions.
+
+        With ``enable_guided_candidates``, one of the point mutations and one of the
+        multi-mutations are chosen with the model of the properties instead of at
+        random (see _guided_candidates), once enough sequences were evaluated.
         """
         # Guard against mutating while fixed positions are still unresolved
         # (index-only form, no starting sequence yet). run() resolves before
@@ -2002,6 +2395,9 @@ class SequenceOptimizer:
         if self.enable_shuffling and iteration % self.shuffle_frequency == 0:
             # When shuffling, allocate more candidates to shuffled variants
             shuffle_count = remaining // 3  # 1/3 for shuffling
+            # make sure there is a shuffled candidate even if there are only a few candidates.
+            if shuffle_count == 0 and remaining > 0:
+                shuffle_count = 1
             multi_mut_count = remaining // 3  # 1/3 for multi-mutations
             single_mut_count = remaining - shuffle_count - multi_mut_count  # remainder for single
         else:
@@ -2034,16 +2430,47 @@ class SequenceOptimizer:
             point_mut = lambda seq: make_point_mutation(seq, seed=self._rng.getrandbits(64))
             multi_mut = lambda seq, n: make_multi_mutations(seq, n, seed=self._rng.getrandbits(64))
 
-        # Generate single point mutations
-        for _ in range(single_mut_count):
-            candidates.append(point_mut(sequence))
-        
-        # Generate multiple mutations with varied mutation counts
+        # the most mutations of a multi-mutation
         max_muts = max(
             self.min_mutations,
             min(self.max_mutations, seq_length // self.mutation_ratio),
         )
-        
+
+        # Candidates that are chosen with the model of the properties instead of at random (see
+        # _guided_candidates): one substitution takes the place of a point mutation, and a series
+        # of substitutions takes the place of a multi-mutation. One point mutation always stays
+        # random, because the model learns from the mutations that it did not choose itself.
+        guided_candidates = []
+        self._guided_parent = None
+        if self._guided_model is not None and self._guided_model.is_ready():
+            wants_single = single_mut_count >= 2
+            wants_series = multi_mut_count >= 1
+            single, series = None, None
+            if wants_single or wants_series:
+                single, series = self._guided_candidates(sequence, min(optimizer_guidance.GUIDED_MAX_SUBSTITUTIONS, max_muts))
+            for wanted, candidate, replaces_point_mutation in ((wants_single, single, True), (wants_series, series, False)):
+                if not wanted:
+                    continue
+                if candidate is None or candidate == sequence or candidate in guided_candidates:
+                    # The model has no substitution for this candidate, so what is left to improve
+                    # does not follow from the composition. A swap changes the order of the residues
+                    # and keeps the composition. If swap candidates are turned off, the candidate
+                    # is the random mutation that it would have been.
+                    if self.num_swap_candidates == 0:
+                        continue
+                    candidate = self._swap_positions_mutation(sequence, 1)
+                guided_candidates.append(candidate)
+                if replaces_point_mutation:
+                    single_mut_count -= 1
+                else:
+                    multi_mut_count -= 1
+
+        # Generate single point mutations
+        for _ in range(single_mut_count):
+            candidates.append(point_mut(sequence))
+        candidates.extend(guided_candidates)
+
+        # Generate multiple mutations with varied mutation counts.
         # Adapt mutation intensity based on stagnation level.
         # As stagnation deepens, shift from small mutations (exploitation)
         # toward larger mutations (exploration). This widens the search
@@ -2073,6 +2500,13 @@ class SequenceOptimizer:
         # positions we shuffle only the free positions so the pinned
         # residues stay put; otherwise use the Cython shuffler.
         if self.enable_shuffling and iteration % self.shuffle_frequency == 0:
+            # A window can only be shuffled if the sequence is longer than the window. A
+            # sequence that is not longer than the window is always shuffled as a whole,
+            # because otherwise the Cython shuffler returns the sequence unchanged.
+            if seq_length > self.shuffle_window_size:
+                global_shuffle_probability = self.global_shuffle_probability
+            else:
+                global_shuffle_probability = 1.0
             for _ in range(shuffle_count):
                 if self._fixed_map:
                     candidates.append(self._fixed_aware_shuffle(sequence))
@@ -2081,13 +2515,218 @@ class SequenceOptimizer:
                         shuffle_sequence(
                         sequence,
                         window_size=self.shuffle_window_size,
-                        global_shuffle_probability=self.global_shuffle_probability,
+                        global_shuffle_probability=global_shuffle_probability,
                         seed=self._rng.getrandbits(64),
                     )
                 )
 
-        return candidates[:self.num_candidates]
-    
+        candidates = candidates[:self.num_candidates]
+
+        # Add candidates that swap the residues at two positions. A swap keeps the composition,
+        # so it changes the properties that depend on the order of the residues (kappa, SCD, SHD,
+        # profiles) without changing the properties that only depend on the composition. A point
+        # mutation can not do that, because it always changes the composition. When the
+        # composition is fully constrained, every mutation above is already a swap.
+        if not self._composition_fully_constrained:
+            for _ in range(self.num_swap_candidates):
+                candidates.append(self._swap_positions_mutation(sequence, 1))
+
+        # When these candidates are evaluated, how they differ from the current sequence is
+        # compared to what the model predicts for them (see _queue_for_guided_model).
+        if self._guided_parent is not None:
+            self._candidates_of_iteration = set(candidates)
+
+        return candidates
+
+    def _start_guided_model(self) -> None:
+        """
+        Make the model that the guided candidates of a run are chosen with (see
+        _guided_candidates). The model starts without any sequences, so nothing from
+        a previous run is used.
+
+        The model is not made if ``enable_guided_candidates`` is False, or if the
+        composition can not change (``aa_fraction_ranges`` that fix it completely),
+        because every guided candidate changes the composition.
+        """
+        self._guided_model = None
+        self._guided_parent = None
+        self._candidates_of_iteration = set()
+        self._guided_value_keys = []
+        self._guided_tolerances = []
+        if not self.enable_guided_candidates or self._composition_fully_constrained or not self.properties:
+            return
+        constraints, targets = [], []
+        for prop in self.properties:
+            # The model predicts one number for every property. For most properties, that is
+            # the value of the property, and the error follows from the value, the target and
+            # the kind of constraint. That is not so for a linear profile, for a property that
+            # already uses the constraint in its value, or for a class that calculates its error
+            # in its own way. For those, the error is the number that is predicted: it is used
+            # as a value that must not be above 0.
+            error_follows_from_value = (
+                not prop.calculate_as_linear_profile
+                and not prop.constraint_applied_to_raw_value
+                and type(prop).calculate is ProteinProperty.calculate
+                and type(prop).calculate_batch is ProteinProperty.calculate_batch
+                and type(prop).calculate_error is ProteinProperty.calculate_error
+                and type(prop).calculate_error_batch is ProteinProperty.calculate_error_batch
+                and isinstance(prop.target_value, (int, float))
+            )
+            if error_follows_from_value:
+                constraints.append(str(prop.constraint_type))
+                targets.append(float(prop.target_value))
+                self._guided_value_keys.append((prop.tracking_property_name, 'raw_value'))
+            else:
+                constraints.append('maximum')
+                targets.append(0.0)
+                self._guided_value_keys.append((prop.tracking_property_name, 'raw_error'))
+            self._guided_tolerances.append(float(getattr(prop, '_tolerance', 0.0)))
+        self._guided_model = optimizer_guidance.CompositionModel(self.aa_list, self.target_length, constraints, targets)
+
+    def _queue_for_guided_model(self, sequences: List[str], raw_values: List[Dict[str, Dict[str, Any]]]) -> None:
+        """
+        Hand sequences that were just evaluated over to the model of the properties.
+
+        Parameters
+        ----------
+        sequences : list of str
+            The sequences
+        raw_values : list of dict
+            The raw values of each sequence, as they are kept in the evaluation cache
+        """
+        try:
+            values = [[float(raw[name][key]) for name, key in self._guided_value_keys] for raw in raw_values]
+        except (TypeError, ValueError):
+            # a property returned something that is not a number, so its values can not be modelled
+            self._guided_model = None
+            self._guided_parent = None
+            return
+        # If these are the candidates of this iteration, the model also gets the sequence that
+        # they were made from, so that it can check what it predicted for them.
+        if self._guided_parent is not None and sequences[0] in self._candidates_of_iteration:
+            parent, parent_values = self._guided_parent
+            self._guided_model.queue_sequences(sequences, values, parent=parent, parent_values=parent_values)
+        else:
+            self._guided_model.queue_sequences(sequences, values)
+
+    def _substitution_is_allowed(self, counts: List[int], replaced: int, replacement: int) -> bool:
+        """
+        Whether ``aa_fraction_ranges`` allows one residue to be replaced by another amino acid.
+
+        Parameters
+        ----------
+        counts : list of int
+            The number of each amino acid in the sequence (in the order of ``self.aa_list``)
+        replaced : int
+            Position in ``self.aa_list`` of the amino acid that is replaced
+        replacement : int
+            Position in ``self.aa_list`` of the amino acid that replaces it
+
+        Returns
+        -------
+        bool
+            True if every amino acid and every group of amino acids is still within its range
+        """
+        replaced_aa, replacement_aa = self.aa_list[replaced], self.aa_list[replacement]
+        if counts[replaced] - 1 < self._aa_count_bounds[replaced_aa][0]:
+            return False
+        if counts[replacement] + 1 > self._aa_count_bounds[replacement_aa][1]:
+            return False
+        for members, lowest, highest in (self._aa_group_bounds or []):
+            change = (replacement_aa in members) - (replaced_aa in members)
+            if change:
+                number = sum(counts[self._aa_index[aa]] for aa in members) + change
+                if number < lowest or number > highest:
+                    return False
+        return True
+
+    def _guided_candidates(self, sequence: str, max_substitutions: int) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Make candidates with substitutions that the model of the properties predicts to
+        bring the sequence closer to the targets.
+
+        The model (see goose.backend.optimizer_guidance) is fitted to the sequences that
+        were evaluated in this run. It predicts how each property changes when one amino
+        acid is replaced by another, and from that the weighted error of the sequence after
+        a substitution. The model chooses which amino acid is replaced by which. The
+        position is chosen at random here, between the positions that can be changed.
+
+        Parameters
+        ----------
+        sequence : str
+            The sequence that the candidates are made from. It has to be in the evaluation cache.
+        max_substitutions : int
+            The most substitutions in the candidate with several substitutions
+
+        Returns
+        -------
+        tuple
+            (candidate with one substitution, candidate with a series of substitutions).
+            A candidate is None if the model does not predict any substitution to help.
+        """
+        raw_values = self._raw_property_cache.get(self._sequence_id_map.get(sequence))
+        if raw_values is None:
+            return None, None
+        try:
+            values = [float(raw_values[name][key]) for name, key in self._guided_value_keys]
+        except (TypeError, ValueError):
+            self._guided_model = None
+            return None, None
+        self._guided_parent = (sequence, values)
+
+        # what the error of each property is multiplied by in the weighted error (see _assemble_property_info)
+        factors = [
+            self.normalization_factors.get(prop_name, 1.0) * self.norm_boost_factors.get(prop_name, 1.0)
+            * prop.weight * self.property_scales.get(prop_name, 1.0)
+            for prop, prop_name in zip(self.properties, self._property_names)
+        ]
+        aa_list = self.aa_list
+        counts = [sequence.count(aa) for aa in aa_list]
+        # the number of positions with each amino acid that can be changed
+        fixed_indices = self._fixed_indices if self._fixed_map else ()
+        if fixed_indices:
+            available = list(counts)
+            for i in fixed_indices:
+                available[self._aa_index[sequence[i]]] -= 1
+        else:
+            available = counts
+        single_substitutions, series = self._guided_model.choose_substitutions(
+            counts, values, factors, self._guided_tolerances, available, max_substitutions, self._rng,
+            is_allowed=self._substitution_is_allowed if self._aa_count_bounds is not None else None,
+        )
+        if not single_substitutions and not series:
+            return None, None
+
+        # the positions of an amino acid that can be changed are looked up when a substitution needs them
+        positions: Dict[str, List[int]] = {}
+
+        def positions_with(aa):
+            if aa not in positions:
+                where = []
+                i = sequence.find(aa)
+                while i != -1:
+                    if i not in fixed_indices:
+                        where.append(i)
+                    i = sequence.find(aa, i + 1)
+                positions[aa] = where
+            return positions[aa]
+
+        single = None
+        if single_substitutions:
+            replaced, replacement = single_substitutions[self._rng.randrange(len(single_substitutions))]
+            where = positions_with(aa_list[replaced])
+            position = where[self._rng.randrange(len(where))]
+            single = sequence[:position] + aa_list[replacement] + sequence[position + 1:]
+        several = None
+        if series:
+            residues = list(sequence)
+            for replaced, replacement in series:
+                # every position is changed once
+                where = positions_with(aa_list[replaced])
+                residues[where.pop(self._rng.randrange(len(where)))] = aa_list[replacement]
+            several = ''.join(residues)
+        return single, several
+
     def _compute_convergence_state(self) -> Tuple[bool, float]:
         """
         Compute convergence state without mutating any optimizer state.
@@ -2207,13 +2846,14 @@ class SequenceOptimizer:
         worst_props = []
         normalization_fixes = []
         
-        # Calculate total raw error (weighted) for unsatisfied properties.
-        # Using weight here ensures the contribution math respects user
-        # priorities -- a property with weight=3000 will dominate the
+        # Calculate total raw error (weighted, on the scale of each property) for
+        # unsatisfied properties. Using weight here ensures the contribution math
+        # respects user priorities -- a property with weight=3000 will dominate the
         # contribution share even if its raw_error is small in absolute terms.
-        total_raw_error = self._weighted_raw_sum(current_property_info, unsatisfied_only=True)
+        total_raw_error = self._weighted_scaled_sum(current_property_info, unsatisfied_only=True)
         
         property_priorities = []
+        contributions = {}
         
         for prop_name in self.property_scales:
             prop_info = current_property_info.get(prop_name, {})
@@ -2229,45 +2869,39 @@ class SequenceOptimizer:
                     self.logger.info(f"   ✅ {prop_name} satisfied: error {raw_error:.4f} <= tolerance {tolerance:.4f}")
                 continue
             
-            # Calculate contribution (weight * raw_error / total_weighted_raw)
-            # so user weights drive priority while staying scale-invariant.
+            # Calculate contribution (weight * raw_error / total_weighted_raw, with
+            # the raw errors on the scale of each property) so user weights drive
+            # priority while staying scale-invariant.
             weight = prop_info.get('weight', 1.0)
-            contribution = (raw_error * weight) / total_raw_error if total_raw_error > 0 else 0
+            contribution = (raw_error * weight * norm_factor) / total_raw_error if total_raw_error > 0 else 0
+            contributions[prop_name] = contribution
             
-            # Find properties that haven't improved recently (trend-based stagnation)
-            improvements = list(self.property_improvements[prop_name])
+            # Find properties that haven't improved recently (trend-based stagnation).
+            # The error now is compared to the error when the optimizer last improved (or
+            # last recovered), which is the stretch that the optimizer has been stagnant
+            # for. The change is per iteration and relative to the error at the start.
             trend_stagnant = False
             trend_score = 0.0
-            if len(improvements) >= self.min_trend_samples:
-                # Closed-form slope (see _update_property_scaling).
-                _y = np.asarray(improvements, dtype=float)
-                _n = _y.shape[0]
-                _x = np.arange(_n, dtype=float)
-                _xm = (_n - 1) * 0.5
-                _ym = float(_y.mean())
-                _dx = _x - _xm
-                _denom = float((_dx * _dx).sum())
-                trend = float((_dx * (_y - _ym)).sum()) / _denom if _denom > 0 else 0.0
-                # Normalize by mean magnitude in the window so the threshold
-                # is comparable across properties of different scale (#10).
-                window_mean = max(abs(_ym), 1e-8)
-                relative_trend = trend / window_mean
+            start_error = self._stagnation_start_errors.get(prop_name)
+            if start_error is not None:
+                relative_trend = (raw_error - start_error) / (max(abs(start_error), 1e-8) * max(self.stagnation_threshold, 1))
                 # Use a stricter threshold: only boost if relative trend is
                 # positive (getting worse) or very flat.
-                if relative_trend >= -0.0001:
+                if relative_trend >= self.improvement_trend_threshold:
                     trend_stagnant = True
                     trend_score = relative_trend  # Higher score = worse trend
             
-            # Check for normalization-based stagnation (high raw error + low normalization)
-            normalization_stagnant = ((raw_error > 0.3 and norm_factor < 0.2) or 
-                                    (raw_error > 0.8))
+            # Check for normalization-based stagnation (the property has most of the error).
+            # The share of the error is used and not the raw error or the normalization
+            # factor, which both depend on the units of the property.
+            normalization_stagnant = contribution > 0.8
             
             # Calculate priority score (higher = more need for boost)
             priority_score = 0.0
             if trend_stagnant:
                 priority_score += contribution * 2.0 + trend_score * 10.0  # Weight by contribution and trend
             if normalization_stagnant:
-                priority_score += raw_error * 5.0  # Weight by raw error magnitude
+                priority_score += contribution * 5.0  # Weight by the share of the error
                 
             if trend_stagnant or normalization_stagnant:
                 property_priorities.append((prop_name, priority_score, trend_stagnant, normalization_stagnant, raw_error, norm_factor, contribution))
@@ -2291,20 +2925,14 @@ class SequenceOptimizer:
             if trend_stagnant:
                 worst_props.append(prop_name)
             
-            # Check if property needs normalization fix (either explicitly detected or trend stagnant with low norm factor)
-            needs_norm_fix = normalization_stagnant or (trend_stagnant and norm_factor < 0.5)
+            # Check if property needs normalization fix (it has most of the error)
+            needs_norm_fix = normalization_stagnant
             
             if needs_norm_fix:
                 normalization_fixes.append(prop_name)
                 if self.debugging:
-                    reason = "normalization issue" if normalization_stagnant else "low norm_factor + trend stagnant"
                     self.logger.info(f"   🔧 Boosting {prop_name}: {contribution*100:.1f}% contribution "
-                                   f"({reason}, raw_error: {raw_error:.3f}, norm_factor: {norm_factor:.3f})")
-        
-        # Boost scaling for trend-stagnant properties
-        for prop_name in worst_props:
-            self.property_scales[prop_name] *= self.stagnation_boost_factor
-            self.property_scales[prop_name] = min(self.property_scales[prop_name], self.max_scale)
+                                   f"(normalization issue, raw_error: {raw_error:.3f}, norm_factor: {norm_factor:.3f})")
         
         # Fallback: if no properties meet threshold, boost the top contributor to avoid total stagnation
         if boosted_count == 0 and property_priorities:
@@ -2316,13 +2944,17 @@ class SequenceOptimizer:
                 worst_props.append(prop_name)
             
             # Apply same normalization fix logic as main loop
-            needs_norm_fix = normalization_stagnant or (trend_stagnant and norm_factor < 0.5)
+            needs_norm_fix = normalization_stagnant
             if needs_norm_fix:
                 normalization_fixes.append(prop_name)
                 if self.debugging:
-                    reason = "normalization issue" if normalization_stagnant else "low norm_factor + trend stagnant"
-                    self.logger.info(f"   🔧 Fallback normalization fix for {prop_name}: {reason} "
+                    self.logger.info(f"   🔧 Fallback normalization fix for {prop_name}: normalization issue "
                                    f"(raw_error: {raw_error:.3f}, norm_factor: {norm_factor:.3f})")
+        
+        # Boost scaling for trend-stagnant properties
+        for prop_name in worst_props:
+            self.property_scales[prop_name] *= self.stagnation_boost_factor
+            self.property_scales[prop_name] = min(self.property_scales[prop_name], self.max_scale)
         
         # Apply normalization fixes for under-normalized properties using the
         # *recovery boost* layer rather than mutating the clipped
@@ -2334,10 +2966,11 @@ class SequenceOptimizer:
             raw_error = prop_info.get('raw_error', 0)
             old_boost = self.norm_boost_factors.get(prop_name, 1.0)
 
-            # Be more aggressive with boost based on raw error magnitude
-            if raw_error > 0.8:
+            # Be more aggressive with boost based on the share of the error
+            contribution = contributions.get(prop_name, 0.0)
+            if contribution > 0.8:
                 new_boost = min(self.max_norm_boost, max(old_boost * 3.0, 5.0))
-            elif raw_error > 0.5:
+            elif contribution > 0.5:
                 new_boost = min(self.max_norm_boost, old_boost * 2.5)
             else:
                 new_boost = min(self.max_norm_boost, old_boost * 1.5)
@@ -2425,10 +3058,11 @@ class SequenceOptimizer:
         best_emergency_raw_error = current_best_raw_error
         best_emergency_seq = self.best_sequence
         
-        for seq in diverse_sequences:
-            weighted_error, property_info = self._evaluate_sequence(seq)
+        # evaluated together, so that properties that are calculated in batches are calculated once
+        diverse_results = self._evaluate_sequence(diverse_sequences)
+        for seq, (weighted_error, property_info) in zip(diverse_sequences, diverse_results):
             # Weighted raw error so user priorities matter (#weight-fix).
-            raw_error = self._weighted_raw_sum(property_info, unsatisfied_only=True)
+            raw_error = self._weighted_scaled_sum(property_info, unsatisfied_only=True)
             
             # Acceptance: improves weighted error; raw monotonicity is honored
             # only when the user opted in (consistent with the main loop, #7).
@@ -2567,22 +3201,183 @@ class SequenceOptimizer:
             'early_stopping_enabled': self.enable_early_convergence
         }
     
-    def run(self) -> str:
+    def _reset_run_state(self) -> None:
+        """
+        Reset everything that changes during a run, so that run() can be used again
+        on the same optimizer and start from a clean state.
+
+        The properties, settings, starting sequence, fixed positions and the evaluation
+        cache are kept (cached property values do not depend on anything that is reset).
+        Normalization factors are only reset if they were calculated by the previous run.
+        """
+        self.iteration = 0
+        self.convergence_counter = 0
+        self.best_sequence = ""
+        self.best_error = float('inf')
+        self.best_error_history.clear()
+        self.best_raw_error_history.clear()
+        for prop_name in self.property_scales:
+            self.property_scales[prop_name] = 1.0
+            self.property_improvements[prop_name].clear()
+        self.norm_boost_factors = {}
+        self._scale_freeze_until = -1
+        self._consecutive_stagnation_recoveries = 0
+        self._stagnation_start_errors = {}
+        self._sideways_tabu.clear()
+        self._elite_pool = []
+        self._global_best_sequence = None
+        self._global_best_raw_error = float('inf')
+        self._global_best_rank = (True, float('inf'))
+        # the cached property info of the best sequence depends on the scales
+        self._best_sequence_property_info = None
+        if hasattr(self, '_best_sequence_property_info_cache_id'):
+            delattr(self, '_best_sequence_property_info_cache_id')
+        # normalization factors from the previous run are calculated again for this run
+        if self._normalization_from_run:
+            self._normalization_initialized = False
+            self._normalization_from_run = False
+            self.normalization_factors = {}
+            self.property_error_scales = {}
+            self.initial_property_errors = {}
+
+    def run(self, num_sequences: int = 1, num_processes: int = 1) -> Union[str, List[str]]:
         """
         Run the optimization.
-        
+
+        Parameters
+        ----------
+        num_sequences : int
+            The number of sequences to make. Default: 1. With more than 1, a list of that
+            many different sequences is returned. Each sequence is made by its own run,
+            with its own random numbers, and all runs are made at the same time. That is
+            faster than calling run() again for every sequence if the properties use a
+            network (radius of gyration, end-to-end distance, disorder), because the
+            candidates of all runs are predicted in one call. It makes no difference in
+            time for other properties, unless ``num_processes`` is also used.
+        num_processes : int
+            The most worker processes that are used, so that more than one core is used.
+            Default: 1 (everything is done in this process).
+
+            With ``num_sequences`` above 1, the runs are divided over that many worker
+            processes (never more processes than sequences). This helps with every
+            property.
+
+            With one sequence, the run stays in this process and the worker processes
+            calculate the properties of the candidates of each iteration. The run makes
+            the same sequence as without them. This helps for properties that take long
+            to calculate for every sequence (the interaction properties, such as
+            ``MatchSelfIntermap``). The properties are timed first, and the worker
+            processes are only started if they save time. At most one process is used
+            for every new candidate of an iteration (5 with the default settings).
+
+            Starting the processes takes a few seconds, so they pay off if making the
+            sequences takes longer than that. Each process needs about 0.6 GB of memory.
+            In a script, the code that calls run() must be under
+            ``if __name__ == '__main__':`` to use worker processes, because every worker
+            process imports the script. A property that is defined in a notebook can not
+            be used by worker processes. Everything is then done in this process.
+
         Returns
         -------
-        best_sequence : str
-            Optimized sequence
+        str or list of str
+            The optimized sequence. If ``num_sequences`` is above 1, a list of
+            ``num_sequences`` different sequences.
+
+        Notes
+        -----
+        With ``num_sequences`` above 1, the attributes of the optimizer that describe a
+        run (``best_sequence``, ``iteration``, ...) are not changed, and the progress of
+        all runs is shown together. An optimizer with a ``seed`` makes the same sequences
+        every time a script is run. An error is raised if fewer than ``num_sequences``
+        different sequences can be made (for example, if a starting sequence was set that
+        already meets every target, because every run then returns that sequence).
         """
+        for name, value in (('num_sequences', num_sequences), ('num_processes', num_processes)):
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+                raise ValueError(f"{name} must be an integer that is at least 1, got {value!r}.")
         if not self.properties:
             raise ValueError("No properties defined for optimization")
+        if num_sequences > 1:
+            return self._make_several_sequences(int(num_sequences), int(num_processes))
+        # one run, which calculates the sequences that it wants evaluated itself
+        if num_processes > 1:
+            self._property_workers = self._make_property_workers(int(num_processes))
+        steps = self._run_steps()
+        try:
+            next(steps)
+            while True:
+                steps.send(None)
+        except StopIteration as finished:
+            return finished.value
+        finally:
+            if self._property_workers is not None:
+                self._property_workers.close()
+                self._property_workers = None
+
+    def _make_property_workers(self, num_processes: int) -> Optional[optimizer_many_runs.PropertyWorkers]:
+        """
+        Make the worker processes that calculate properties during one run (see run and
+        goose.backend.optimizer_many_runs.PropertyWorkers). The processes themselves are
+        started during the run, if it turns out that they save time.
+
+        Parameters
+        ----------
+        num_processes : int
+            The most worker processes to use
+
+        Returns
+        -------
+        PropertyWorkers or None
+            None if the run can not use worker processes
+        """
+        # the properties that worker processes can calculate
+        properties = [prop for prop in self.properties if not prop.calculate_in_batch]
+        # The candidates of an iteration that were not evaluated before: all but the first one,
+        # which is the sequence that the others are made from (see _generate_candidates).
+        sequences_in_iteration = self.num_candidates - 1
+        if not self._composition_fully_constrained:
+            sequences_in_iteration += self.num_swap_candidates
+        payload = None
+        if not properties:
+            reason = ('all properties of this optimizer are calculated for every candidate in one call '
+                      '(worker processes calculate the properties that are calculated one sequence at a time)')
+        elif sequences_in_iteration < 2:
+            reason = 'an iteration has fewer than two new sequences with these settings (see num_candidates)'
+        else:
+            payload, reason = optimizer_many_runs.pickle_properties_for_workers(properties)
+        if payload is None:
+            if self.verbose:
+                self.logger.warning(f"The run does not use worker processes, because {reason}.")
+            return None
+        return optimizer_many_runs.PropertyWorkers(payload, num_processes, sequences_in_iteration, self.max_iterations)
+
+    def _run_steps(self) -> Generator[List[str], Optional[List[Dict[str, Dict[str, Any]]]], str]:
+        """
+        One run of the optimization, as a series of steps.
+
+        This is a generator. Every step hands over the list of sequences that the run
+        evaluates next (first the starting candidates, then the candidates of each
+        iteration). It is sent the raw values of those of them that are not in the cache
+        (see _uncached_sequences and _calculate_raw_values), or None to calculate them
+        here. That way the sequences of several runs can be calculated in one call (see
+        goose.backend.optimizer_many_runs). When the run is finished, the generator
+        returns the optimized sequence.
+        """
+        # If run() was already used, start this run from a clean state. Otherwise the
+        # iteration count, error histories, property scales and normalization factors
+        # of the previous run would be carried over into this one.
+        if self._has_run:
+            self._reset_run_state()
+        self._has_run = True
 
         # Resolve any deferred fixed positions (index-only form) now that the
         # starting sequence, if any, is known. No-op when fixed_positions is
         # unset or already resolved.
         self._resolve_fixed_positions()
+
+        # The model that the guided candidates are chosen with learns from every sequence that is
+        # evaluated in this run, starting with the starting candidates below.
+        self._start_guided_model()
 
         # Initialize with best of multiple diverse sequences
         if self.starting_sequence is None:
@@ -2636,13 +3431,30 @@ class SequenceOptimizer:
                 self.logger.info(f"Using provided starting sequence for optimization...")
         
         # Batch evaluate initial candidates
-        initial_results = self._evaluate_sequence(initial_candidates)
+        precalculated = yield initial_candidates
+        initial_results = self._evaluate_sequence(initial_candidates, precalculated=precalculated)
+
+        # Compute normalization factors before the candidates are compared, so that the
+        # starting candidate is chosen on the scales that are used for the rest of the run.
+        # Without the factors, the property with the largest numbers decides the choice.
+        if self.debugging:
+            self.logger.info(f"📏 Calculating dynamic normalization factors:")
+        if not self._normalization_initialized:
+            # The factors do not depend on how far a sequence is from the targets (see
+            # _calculate_initial_normalization). The sequence is only used to estimate how
+            # much a mutation changes properties without a tolerance. That depends on the
+            # sequence, so a candidate that is close to the targets is used. With a
+            # starting sequence, that is the starting sequence.
+            reference_idx = self._candidate_closest_to_targets_by_rank(initial_results)
+            self._calculate_initial_normalization(initial_candidates[reference_idx])
+            # these factors belong to this run, so they are calculated again if run() is used again.
+            self._normalization_from_run = True
+        elif self.debugging:
+            self.logger.info("   Using pre-computed normalization factors.")
 
         # Use the checkpoint ordering for seed selection too: a candidate
-        # meeting every tolerance wins over a lower-raw-error infeasible one.
-        # The weighted raw sum remains scale-invariant and breaks ties.
-        prop_weights = [p.weight for p in self.properties]
-        names = self._property_names
+        # meeting every tolerance wins over a lower-error infeasible one.
+        # The weighted sum of errors is on the scale of each property and breaks ties.
         best_initial_idx = 0
         best_initial_rank = (True, float('inf'))
         for i, (_, prop_info) in enumerate(initial_results):
@@ -2654,17 +3466,14 @@ class SequenceOptimizer:
         best_initial_error = initial_results[best_initial_idx][0]
         
         # Seed the elite pool with the top-K of the initial batch (free, no
-        # extra evaluations). Pool ranking uses the weight-aware raw sum so
+        # extra evaluations). Pool ranking uses the weight-aware sum of errors so
         # user priorities steer pool ordering as well.
         if self.elite_pool_size > 1:
             self._elite_pool = []
             scored = []
             for i, (w_err, prop_info) in enumerate(initial_results):
-                raw_sum = sum(
-                    prop_info[n]['raw_error'] * w
-                    for n, w in zip(names, prop_weights)
-                )
-                scored.append((raw_sum, w_err, initial_candidates[i]))
+                scaled_sum = self._weighted_scaled_sum(prop_info, unsatisfied_only=False)
+                scored.append((scaled_sum, w_err, initial_candidates[i]))
             scored.sort(key=lambda x: x[0])
             seen = set()
             for entry in scored:
@@ -2680,7 +3489,6 @@ class SequenceOptimizer:
         self.best_error = best_initial_error
         self.best_error_history.append(self.best_error)        
 
-        # Calculate dynamic normalization factors based on initial sequence
         if self.verbose:
             self.logger.info(f"Starting optimization (target length: {self.target_length})")
             self.logger.info(f"Starting optimization with initial sequence: {self.best_sequence}")
@@ -2688,49 +3496,6 @@ class SequenceOptimizer:
         # debugging info
         if self.debugging:
             self.logger.info(f"   Initial error: {self.best_error:.4f}")        
-            self.logger.info(f"📏 Calculating dynamic normalization factors:")
-        
-        # Compute normalization factors. When a starting sequence was provided
-        # via set_initial_sequence(), compute normalization from a diverse
-        # reference sequence rather than the (potentially unbalanced) starting
-        # sequence. This avoids pathological normalization where properties
-        # already near target get over-protected (high norm factor) while
-        # far-from-target properties get dampened (low norm factor).
-        if not self._normalization_initialized:
-            if self.starting_sequence is not None:
-                # Generate a diverse reference sequence for normalization
-                if self._aa_count_bounds is not None:
-                    norm_ref = self._build_constrained_random_sequence(self.target_length)
-                else:
-                    norm_refs = build_diverse_initial_sequences(self.target_length, num_sequences=5, rng=self._rng)
-                    if self._fixed_map:
-                        # Keep the reference inside the feasible space so the
-                        # normalization scale reflects sequences the optimizer
-                        # can actually reach.
-                        norm_refs = [self._apply_fixed(s) for s in norm_refs]
-                    # Pick the reference with the most balanced errors
-                    # (closest to geometric mean across properties)
-                    best_balance = float('inf')
-                    norm_ref = norm_refs[0]
-                    for ref_seq in norm_refs:
-                        ref_protein = sparrow.Protein(ref_seq)
-                        ref_errors = []
-                        for prop in self.properties:
-                            _, raw_err = prop.calculate(ref_protein)
-                            ref_errors.append(max(raw_err, 1e-6))
-                        if len(ref_errors) > 1:
-                            # Balance = ratio of max to min error (lower = more balanced)
-                            balance_ratio = max(ref_errors) / min(ref_errors)
-                            if balance_ratio < best_balance:
-                                best_balance = balance_ratio
-                                norm_ref = ref_seq
-                self._calculate_initial_normalization(norm_ref)
-                if self.debugging:
-                    self.logger.info("   Normalization computed from diverse reference (not starting sequence).")
-            else:
-                self._calculate_initial_normalization(self.best_sequence)
-        elif self.debugging:
-            self.logger.info("   Using pre-computed normalization factors.")
         
         # Recalculate initial error with normalization applied
         self.best_error, initial_property_info = self._evaluate_sequence(self.best_sequence)
@@ -2749,13 +3514,13 @@ class SequenceOptimizer:
         )
         stagnation_counter = 0
         
-        # Track best raw error (weight-aware, unsatisfied) so progress
-        # tracking and pool ranking honor user priorities. Reuses
-        # initial_property_info from the evaluation above (raw values are
-        # invariant to scale/normalization, so re-assembly would yield the
-        # same raw_error / within_tolerance fields).
-        best_raw_error = self._weighted_raw_sum(initial_property_info, unsatisfied_only=True)
+        # Track best raw error (weight-aware, unsatisfied, on the scale of each
+        # property) so progress tracking and pool ranking honor user priorities
+        # and do not depend on the units of the properties. Reuses
+        # initial_property_info from the evaluation above.
+        best_raw_error = self._weighted_scaled_sum(initial_property_info, unsatisfied_only=True)
         self.best_raw_error_history.append(best_raw_error)
+        self._stagnation_start_errors = {name: info['raw_error'] for name, info in initial_property_info.items()}
         
         # Checkpoints prioritize meeting all tolerances. Among sequences with
         # the same feasibility, total weighted raw error gives a stable order.
@@ -2770,6 +3535,10 @@ class SequenceOptimizer:
         # Main optimization loop
         for _ in range(self.max_iterations):
             self.iteration += 1 # increment iteration count.
+            # The scales and normalization can change at the end of an iteration. Make sure that the
+            # weighted error of the current sequence was calculated with the same scales as the
+            # candidates of this iteration, which it is compared to (uses the cache).
+            self._get_best_sequence_property_info()
             # Pick a parent (best_sequence by default; pool member when
             # elite_pool_size > 1) and generate candidates from it. Always
             # include best_sequence so we never lose the global optimum; the
@@ -2783,20 +3552,24 @@ class SequenceOptimizer:
             improved_this_iteration = False
             
             # batch calculate
-            candidate_results = self._evaluate_sequence(candidates)
+            precalculated = yield candidates
+            candidate_results = self._evaluate_sequence(candidates, precalculated=precalculated)
 
             # find best candidate for this iteration
             best_candidate = None
             best_candidate_error = self.best_error
             best_candidate_raw_error = float('inf')
             best_candidate_property_info = None
+            # The lowest weighted error among the candidates of this batch that improve
+            # on the current sequence. It starts as the error of the current sequence.
+            lowest_error = self.best_error
 
             # Process batch results to find best candidate
             for i, (candidate, (weighted_error, property_info)) in enumerate(zip(candidates, candidate_results)):
-                # Weight-aware raw error over unsatisfied properties. Used
-                # for pool ranking and progress tracking; respects priorities
-                # while staying invariant to adaptive scaling.
-                candidate_raw_error = self._weighted_raw_sum(property_info, unsatisfied_only=True)
+                # Weight-aware raw error over unsatisfied properties, on the scale
+                # of each property. Used for pool ranking and progress tracking;
+                # respects priorities while staying invariant to adaptive scaling.
+                candidate_raw_error = self._weighted_scaled_sum(property_info, unsatisfied_only=True)
 
                 # Save evaluated candidates even when an exploratory acceptance
                 # rule would reject them. Feasible solutions take priority.
@@ -2828,18 +3601,21 @@ class SequenceOptimizer:
                 # the unsatisfied raw-error sum does not worsen beyond the
                 # configured slack. (#7)
                 accepted = False
-                if weighted_error < best_candidate_error:
+                if weighted_error < lowest_error:
                     if self.enforce_raw_monotonicity:
                         raw_limit = best_raw_error * (1.0 + self.raw_monotonicity_slack)
                         if candidate_raw_error > raw_limit:
                             continue
                     accepted = True
+                    lowest_error = weighted_error
                 
                 # Sideways acceptance: during stagnation, accept candidates
                 # with equal total error but a different sequence. This lets
                 # the optimizer walk along error-plateaus (ridges) to find
-                # downhill exits. A small tabu set prevents cycling.
-                if (not accepted
+                # downhill exits. A small tabu set prevents cycling. This is only
+                # done if no candidate of this batch was accepted yet, so that it
+                # does not replace a candidate that improves on the current sequence.
+                if (not accepted and best_candidate is None
                     and stagnation_counter >= self.stagnation_threshold // 3
                     and abs(weighted_error - self.best_error) < 1e-8
                     and candidate != self.best_sequence
@@ -2852,21 +3628,24 @@ class SequenceOptimizer:
                 # total weighted error worsens slightly (because a previously-
                 # satisfied property regressed). This lets the optimizer escape
                 # traps caused by interdependent properties (e.g., FCR + NCPR).
-                if not accepted and stagnation_counter >= self.stagnation_threshold // 2:
+                # As for sideways acceptance, only if nothing was accepted yet.
+                if not accepted and best_candidate is None and stagnation_counter >= self.stagnation_threshold // 2:
                     current_best_info = self._get_best_sequence_property_info()
                     currently_unsatisfied = [
                         name for name, info in current_best_info.items()
                         if not info.get('within_tolerance', False)
                     ]
                     if currently_unsatisfied:
-                        # Compute targeted improvement: sum of raw errors for
-                        # the currently-unsatisfied properties in the candidate.
+                        # Compute targeted improvement: sum of raw errors (on the
+                        # scale of each property) for the currently-unsatisfied
+                        # properties in the candidate.
+                        norm_factors = self.normalization_factors
                         candidate_target_err = sum(
-                            property_info[name]['raw_error'] * property_info[name].get('weight', 1.0)
+                            property_info[name]['raw_error'] * property_info[name].get('weight', 1.0) * norm_factors.get(name, 1.0)
                             for name in currently_unsatisfied
                         )
                         current_target_err = sum(
-                            current_best_info[name]['raw_error'] * current_best_info[name].get('weight', 1.0)
+                            current_best_info[name]['raw_error'] * current_best_info[name].get('weight', 1.0) * norm_factors.get(name, 1.0)
                             for name in currently_unsatisfied
                         )
                         # Accept if the unsatisfied properties improved and
@@ -2893,6 +3672,7 @@ class SequenceOptimizer:
                 if best_candidate_raw_error < best_raw_error:
                     improved_this_iteration = True
                     stagnation_counter = 0
+                    self._stagnation_start_errors = {name: info['raw_error'] for name, info in best_candidate_property_info.items()}
                     if self.verbose and self.debugging:
                         improvement = best_raw_error - best_candidate_raw_error
                         self.logger.info(f"   \u2705 Raw error improved by {improvement:.6f}")
@@ -2939,7 +3719,7 @@ class SequenceOptimizer:
                 total_properties = len(self.properties)
 
                 postfix = {
-                    'raw_error': f'{best_raw_error:.4f}',
+                    'raw_error': f'{self._weighted_raw_sum(current_property_info, unsatisfied_only=True):.4f}',
                     'satisfied': f'{satisfied_count}/{total_properties}',
                     'stagnation': stagnation_counter
                 }
@@ -2961,9 +3741,10 @@ class SequenceOptimizer:
             # Check for convergence
             if self._check_convergence():
                 if self.verbose:
-                    conv_info = self.get_convergence_info()
                     self.logger.info(f"\n✅ Converged at iteration {self.iteration}")
                 if self.debugging:
+                    # this is needed even if verbose is False (debugging can be on without verbose).
+                    conv_info = self.get_convergence_info()
                     self.logger.info(f"   Error std: {conv_info['current_error_std']:.6f} < {conv_info['tolerance']:.6f}")
                     self.logger.info(f"   Patience satisfied: {self.convergence_counter}/{self.convergence_patience}")
                 break
@@ -2986,7 +3767,7 @@ class SequenceOptimizer:
                     # Recalculate best raw error after stagnation recovery (scaling may have changed)
                     # Use cached property info (already updated by stagnation recovery)
                     updated_property_info = self._get_best_sequence_property_info()
-                    best_raw_error = self._weighted_raw_sum(updated_property_info, unsatisfied_only=True)
+                    best_raw_error = self._weighted_scaled_sum(updated_property_info, unsatisfied_only=True)
                     
                     # If severely stagnant (multiple consecutive recoveries without
                     # improvement), try emergency diversity injection
@@ -2995,6 +3776,8 @@ class SequenceOptimizer:
                         self._consecutive_stagnation_recoveries = 0
                     
                     stagnation_counter = 0  # Reset counter after recovery
+                    # the next stagnant stretch starts from the current errors
+                    self._stagnation_start_errors = {name: info['raw_error'] for name, info in self._get_best_sequence_property_info().items()}
             else:
                 # Reset consecutive stagnation counter on improvement
                 self._consecutive_stagnation_recoveries = 0
@@ -3046,8 +3829,10 @@ class SequenceOptimizer:
             self.logger.info(f"\n\nOptimization complete!")
             self.logger.info(f"   Final raw error for properties not within tolerance: {unsatisfied_raw_error:.6f}")
             self.logger.info(f"   Properties satisfied: {satisfied_count}/{len(self.properties)}")
-            self.logger.info(f"   Total iterations: {self.iteration + 1}")
-        
+            self.logger.info(f"   Total iterations: {self.iteration}")
+            if self._property_workers is not None:
+                self.logger.info(f"   Worker processes: {self._property_workers.description()}")
+
         if self.debugging:
             self.logger.info(f"   Final weighted error: {final_error:.6f}")
             self.logger.info(f"   Final raw error (all): {total_raw_error:.6f}")
@@ -3088,6 +3873,195 @@ class SequenceOptimizer:
                     )
             self.logger.info(f"\nOptimized sequence:\n{self.best_sequence}")
         return self.best_sequence
+
+    def _result_of_run(self) -> Tuple[str, int, bool]:
+        """
+        What the run that just ended gave, for a run that is one of several (see run).
+
+        Returns
+        -------
+        (str, int, bool)
+            The optimized sequence, the number of iterations of the run, and whether
+            the sequence meets the tolerance of every property
+        """
+        return (self.best_sequence, self.iteration,
+                self._all_properties_within_tolerance(self._get_best_sequence_property_info()))
+
+    def _copy_for_run(self, seed: int) -> 'SequenceOptimizer':
+        """
+        Make a copy of this optimizer for one of several runs that are made at the same
+        time (see run).
+
+        The copy has the settings, the starting sequence and the fixed positions of this
+        optimizer, and it uses the same property objects (a run does not change them).
+        Everything that changes during a run belongs to the copy. It starts without any
+        evaluated sequences and has its own random numbers, so its run gives the sequence
+        that an optimizer with the same settings and properties gives for this seed. The
+        copy does not print anything (the progress of all runs is shown together).
+
+        Parameters
+        ----------
+        seed : int
+            The seed of the random numbers of the copy
+
+        Returns
+        -------
+        SequenceOptimizer
+            The copy
+        """
+        # What is not copied: the properties and the logger are used by all copies, the copy gets
+        # its own random numbers below, and the sequences that were evaluated and the model of the
+        # properties of an earlier run are left out.
+        not_copied = {id(prop): prop for prop in self.properties}
+        not_copied[id(self.logger)] = self.logger
+        not_copied[id(self._rng)] = None
+        not_copied[id(self._raw_property_cache)] = {}
+        not_copied[id(self._sequence_id_map)] = {}
+        if self._guided_model is not None:
+            not_copied[id(self._guided_model)] = None
+        # What was passed in as fixed_positions can be something that can not be copied (a generator,
+        # for example). The copy gets the same positions as a list of indices or as a dict.
+        if self._fixed_positions_spec is not None:
+            not_copied[id(self._fixed_positions_spec)] = (
+                sorted(self._fixed_indices) if self._fixed_needs_sequence else dict(self._fixed_map)
+            )
+        run_copy = copy.deepcopy(self, not_copied)
+        run_copy.seed = seed
+        run_copy._rng = random.Random(seed)
+        run_copy._next_sequence_id = 0
+        run_copy._cache_hits = 0
+        run_copy._cache_misses = 0
+        run_copy.verbose = False
+        run_copy.debugging = False
+        return run_copy
+
+    def _run_copies(self, seeds: List[int], num_processes: int, show_progress: bool) -> List[Tuple[str, int, bool]]:
+        """
+        Make one sequence for every seed, each with a copy of this optimizer (see
+        _copy_for_run). All runs are made at the same time.
+
+        Parameters
+        ----------
+        seeds : list of int
+            The seed of each run
+        num_processes : int
+            The number of worker processes that the runs are divided over. With 1, or if
+            the optimizer can not be used in worker processes, they are made in this process.
+        show_progress : bool
+            Whether a progress bar is shown (only if verbose is on)
+
+        Returns
+        -------
+        list of (str, int, bool)
+            What each run ended with (see _result_of_run), in the order of the seeds
+        """
+        num_runs = len(seeds)
+        # the data for the worker processes, if the runs are made in worker processes
+        payloads = None
+        num_processes = min(num_processes, num_runs)
+        if num_processes > 1:
+            # every process gets every num_processes-th run
+            seed_groups = [seeds[start::num_processes] for start in range(num_processes)]
+            payloads, reason = optimizer_many_runs.pickle_for_workers(self._copy_for_run(0), seed_groups)
+            if payloads is None and self.verbose:
+                self.logger.warning(f"The sequences are made in one process, because {reason}.")
+
+        show_progress = show_progress and self.verbose
+        # The bar counts the iterations of all runs. A run that stops early counts as all of its iterations.
+        progress_bar = tqdm(
+            total=num_runs * self.max_iterations,
+            disable=not show_progress,
+            bar_format='{l_bar}{bar}| [{elapsed}<{remaining}{postfix}]',
+            leave=True,
+        )
+        last_refresh = [0.0]
+
+        def report(iterations: int, finished: int) -> None:
+            # the bar is drawn at most ten times per second
+            now = time.perf_counter()
+            if finished < num_runs and now - last_refresh[0] < 0.1:
+                return
+            last_refresh[0] = now
+            progress_bar.n = iterations
+            progress_bar.set_postfix_str(f'sequences finished: {finished}/{num_runs}', refresh=False)
+            progress_bar.refresh()
+
+        if not show_progress:
+            report = None
+        try:
+            if payloads is not None:
+                results = [None] * num_runs
+                for start, results_of_process in enumerate(optimizer_many_runs.run_in_processes(payloads, report)):
+                    results[start::num_processes] = results_of_process
+            else:
+                results = optimizer_many_runs.run_in_this_process(self, seeds, report)
+        finally:
+            progress_bar.close()
+        return results
+
+    def _make_several_sequences(self, num_sequences: int, num_processes: int) -> List[str]:
+        """
+        Make several different sequences at the same time (see run).
+
+        Parameters
+        ----------
+        num_sequences : int
+            The number of sequences
+        num_processes : int
+            The number of worker processes that the runs are divided over (1: this process)
+
+        Returns
+        -------
+        list of str
+            The sequences, which are all different
+        """
+        # Resolve fixed positions that were given as indices. A problem with them is found
+        # here, before any run is started.
+        self._resolve_fixed_positions()
+        if self.verbose:
+            self.logger.info(f"Making {num_sequences} sequences at the same time (target length: {self.target_length})...")
+
+        results = self._run_copies([self._rng.getrandbits(64) for _ in range(num_sequences)], num_processes, show_progress=True)
+
+        def repeated_sequences() -> List[int]:
+            # the runs that ended with a sequence that a run before them also ended with
+            seen = set()
+            repeated = []
+            for index, (sequence, _iterations, _within_tolerance) in enumerate(results):
+                if sequence in seen:
+                    repeated.append(index)
+                seen.add(sequence)
+            return repeated
+
+        # Runs with different random numbers nearly always end with different sequences. A run that
+        # ended with the sequence of another run is made again with new random numbers.
+        repeated = repeated_sequences()
+        attempts = 0
+        while repeated and attempts < ATTEMPTS_FOR_DIFFERENT_SEQUENCES:
+            attempts += 1
+            new_results = self._run_copies([self._rng.getrandbits(64) for _ in repeated], 1, show_progress=False)
+            for index, result in zip(repeated, new_results):
+                results[index] = result
+            repeated = repeated_sequences()
+        if repeated:
+            raise RuntimeError(
+                f"Only {num_sequences - len(repeated)} of the {num_sequences} different sequences that were asked for "
+                "could be made: the other runs ended with a sequence that another run had already made, also after "
+                "they were made again with new random numbers. This happens if the starting sequence already meets "
+                "every target (every run then returns it), or if very few sequences can meet the targets."
+            )
+
+        if self.verbose:
+            iterations = [result[1] for result in results]
+            satisfied_count = sum(1 for result in results if result[2])
+            self.logger.info(f"\n\nOptimization complete!")
+            self.logger.info(f"   Sequences made: {num_sequences}")
+            self.logger.info(f"   Sequences with all properties satisfied: {satisfied_count}/{num_sequences}")
+            if min(iterations) == max(iterations):
+                self.logger.info(f"   Iterations of each run: {iterations[0]}")
+            else:
+                self.logger.info(f"   Iterations of each run: {min(iterations)} to {max(iterations)}")
+        return [result[0] for result in results]
     
     def _clear_evaluation_cache(self) -> None:
         """Clear the evaluation cache (call when needed)"""

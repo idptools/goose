@@ -45,6 +45,12 @@ dependencies = [
 test = [
   "pytest>=6.1.2",
 ]
+# numba is optional. If it is installed, GOOSE compiles its kappa calculations and the choice
+# of guided candidates in the SequenceOptimizer with it, which makes them several times faster.
+# The results are the same without it.
+fast = [
+  "numba",
+]
 
 [tool.setuptools]
 zip-safe = false

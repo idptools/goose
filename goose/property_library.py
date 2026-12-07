@@ -45,7 +45,7 @@ _MINIMUM_DECIMALS = {'hydropathy': 0, 'FCR': 1, 'NCPR': 1, 'kappa': 1}
 # kwargs that are simply handed off to create.sequence() for every sequence.
 _SEQUENCE_KWARGS = ['attempts', 'disorder_cutoff', 'exclude', 'strict_disorder',
                     'use_weighted_probabilities', 'custom_probabilities',
-                    'metapredict_version', 'max_consecutive_ordered',
+                    'metapredict_version', 'device', 'max_consecutive_ordered',
                     'max_total_ordered', 'batch_size', 'hydropathy_tolerance',
                     'kappa_tolerance', 'max_hydropathy_iterations',
                     'max_kappa_iterations']
@@ -913,7 +913,8 @@ def generate_property_library(length,
         Any keyword argument accepted by create.sequence() other than
         return_all_sequences. These are passed through for every sequence, so
         this is where to set things like attempts, hydropathy_tolerance,
-        kappa_tolerance, exclude, disorder_cutoff, or custom_probabilities.
+        kappa_tolerance, exclude, disorder_cutoff, custom_probabilities, or
+        device (the device that disorder is predicted on, 'cpu' by default).
 
         ``attempts`` limits candidate batches, not the work inside each batch.
         With dynamic batching, attempts=1 still starts 10 candidates and can

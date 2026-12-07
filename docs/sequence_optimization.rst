@@ -21,8 +21,9 @@ The ``SequenceOptimizer`` has been completely rewritten to provide:
 * **Match to arbitrary interaction matrices**: You can now optimize sequences to match arbitrary interaction matrices.
 * **Linear Profiles for Values**: You can now set ``can_be_linear_profile=True`` for some properties and provide a sequence or list of target values. The optimizer will then attempt to match the profile along the values. 
 * **Hard Composition Constraints**: ``aa_fraction_ranges`` can enforce hard per-residue or grouped composition targets or bounds during candidate generation, which is often faster and more reliable than treating composition as another soft optimization objective.
-* **Population Diversity Controls**: ``elite_pool_size`` and ``parent_selection`` can retain multiple strong parent sequences instead of mutating only the current best sequence.
+* **Population Diversity Controls**: ``elite_pool_size`` and ``parent_selection`` can retain multiple strong parent sequences instead of mutating only the current best sequence. This is off by default, and in our tests it made optimization slower (see the note under Advanced Configuration Options).
 * **Reproducibility Controls**: Create a fresh optimizer with the same ``seed`` and inputs to repeat its random choices, including native mutations and shuffles. ``max_cache_size`` bounds cache growth.
+* **Several Sequences at Once**: ``run(num_sequences=...)`` makes several different sequences for the same targets at the same time, and ``num_processes`` divides them over worker processes to use more than one core. ``num_processes`` also makes one run faster if its properties take long to calculate, such as interaction maps (see *Making Several Sequences at Once*).
 
 Critical Differences between SequenceOptimizer and Create Functionality
 -----------------------------------------------------------------------
@@ -63,7 +64,7 @@ Design a sequence of length 50 with a target hydrophobicity:
         goose.Hydrophobicity, 
         target_value=0.5, 
         weight=1.0,
-        tolerance=0.05  # Allow 5% deviation
+        tolerance=0.05  # Within 0.05 of the target
     )
     
     # Run optimization
@@ -77,7 +78,7 @@ Design a sequence of length 50 with a target hydrophobicity:
 
 **Explanation:**
 - ``SequenceOptimizer(target_length=50, max_iterations=1000, verbose=True)``: Creates optimizer with sequence length, iteration limit, and progress reporting.
-- ``add_property(..., tolerance=0.05)``: Adds hydrophobicity optimization with 5% error tolerance.
+- ``add_property(..., tolerance=0.05)``: Adds hydrophobicity optimization that is satisfied when the hydrophobicity is within 0.05 of the target.
 - ``run()``: Executes optimization with adaptive scaling and convergence detection.
 
 **Advanced Quick Start with Multiple Properties:**
@@ -126,6 +127,12 @@ All property classes support three constraint types and individual tolerances:
 .. note::
 
     ``AminoAcidFractions`` remains a soft optimization objective: the optimizer tries to improve it, but intermediate candidates may violate the target fractions. If you need hard composition bounds throughout optimization, use ``aa_fraction_ranges`` on ``SequenceOptimizer`` instead.
+
+.. note::
+
+    For ``MatchSequenceDisorder``, the constraint type is applied to the disorder at each position: ``minimum`` only penalizes positions that are less disordered than the target sequence, and ``maximum`` only penalizes positions that are more disordered.
+
+    The properties that match an interaction matrix, a chemical fingerprint or folded domain surface interactions (``MatchSelfIntermap``, ``MatchIntermap``, ``ModifyAttractiveValues``, ``ModifyRepulsiveValues``, ``ModifyMatrixValues``, ``MatchArbitraryMatrix``, ``ChemicalFingerprint``, ``FDSurfaceEpsilon`` and ``FDSurfacePatchInteractions``) are optimized using how different the sequence is from the target, which is never below 0. Because a minimum of 0 would always be met, ``constraint_type='minimum'`` raises a ``ValueError`` for these properties unless a ``target_value`` above 0 is given.
 
 To specify constraint type, use the ``constraint_type`` argument when adding a property:
 
@@ -186,11 +193,26 @@ To specify constraint type, use the ``constraint_type`` argument when adding a p
 | Property Class                | Description                                   | Key Arguments                                  |
 +===============================+===============================================+================================================+
 | FractionDisorder              | Fraction of disordered residues (0-1)         | target_value, weight, constraint_type,         |
-|                               |                                               | disorder_cutoff                                |
+|                               |                                               | disorder_cutoff, device                        |
 +-------------------------------+-----------------------------------------------+------------------------------------------------+
 | MatchSequenceDisorder         | Match disorder profile of target sequence     | target_sequence, weight, constraint_type,      |
-|                               |                                               | exact_match, target_value                      |
+|                               |                                               | device                                         |
 +-------------------------------+-----------------------------------------------+------------------------------------------------+
+
+Both disorder properties predict disorder with MetaPredict on the CPU. To use a GPU, pass ``device`` when the
+property is added: ``'mps'`` (the GPU of an Apple computer), ``'cuda'``, or ``'cuda:N'`` (the CUDA GPU with index N).
+
+.. code-block:: python
+
+    optimizer.add_property(goose.FractionDisorder, target_value=0.9, device='mps')
+
+The CPU is the default because an optimization predicts a few sequences at a time, and a GPU takes time for every
+call no matter how few sequences are in it. In a test on an Apple computer, 200 iterations with both disorder
+properties took 1.9 seconds with the default and 31.8 seconds with ``device='mps'``. A GPU only pays off if hundreds
+of sequences are predicted in one call (about 500 or more in tests). An optimization does not predict that many at
+a time: with the default settings, at most 125 in an iteration when ``run(num_sequences=...)`` makes 25 or more
+sequences. Disorder scores can differ by 0.0001 between devices, so a seed can give another sequence on another
+device. An error is raised if the device is not available on your computer.
 
 
 **Interaction Properties (Epsilon-based)**
@@ -282,11 +304,13 @@ The ``SequenceOptimizer`` provides extensive control over the optimization proce
         target_length=100,
         # Candidate generation
         num_candidates=5,               # Candidate sequences per iteration
+        num_swap_candidates=1,          # Extra candidates per iteration that swap two positions
+        enable_guided_candidates=True,  # Choose two candidates per iteration with a model of the properties
         num_starting_candidates=100,    # Number of initial sequences to screen
         min_mutations=1,                # Minimum mutations per candidate
         max_mutations=15,               # Maximum mutations per candidate
         mutation_ratio=10,              # Length divisor for mutation calculation
-        elite_pool_size=3,              # Keep top-K parent sequences
+        elite_pool_size=1,              # Keep top-K parent sequences (1 = only the current sequence)
         parent_selection='weighted',    # weighted, uniform, or best
         
         # Shuffling for diversity
@@ -297,6 +321,52 @@ The ``SequenceOptimizer`` provides extensive control over the optimization proce
     )
 
 
+Each iteration, the optimizer tries ``num_candidates`` sequences (the current sequence and mutations of it) and
+``num_swap_candidates`` sequences in which the residues at two positions are swapped. A swap keeps the
+composition of the sequence, so it can change properties that depend on the order of the residues (kappa, SCD,
+SHD, linear profiles) without changing the properties that only depend on the composition (FCR, NCPR,
+hydrophobicity). Set ``num_swap_candidates=0`` to turn swaps off.
+
+**Guided candidates:**
+
+By default, two of the ``num_candidates`` sequences of an iteration are not random mutations. They are chosen with
+a model of the properties, which the optimizer fits to the sequences that it has already evaluated in the run (the
+starting sequences first, then the candidates of every iteration). The model is a straight-line fit of the value
+of each property against the number of each amino acid in the sequence. It predicts how every substitution of one
+amino acid by another changes every property. One candidate gets a substitution that is predicted to bring the
+sequence closer to the targets, and one gets a series of up to 10 of them. The other candidates stay random.
+
+- The model only uses the numbers that the properties return, so it works for every property, including a
+  ``CustomProperty``. No extra sequences are evaluated for it.
+- A property that does not follow from the composition (kappa, for example, depends on the order of the residues)
+  is not predicted. The optimizer checks what the model predicted against the candidates that it evaluates, and
+  stops using the model for a property that it predicts badly. If no substitution is predicted to help, the two
+  candidates are swaps of two positions.
+- ``aa_fraction_ranges`` and ``fixed_positions`` apply to these candidates as to every other candidate.
+
+In tests on 29 optimization problems, guided candidates lowered the number of iterations for 21 of them (for most
+of those to between a half and a thirtieth) and raised it for none, and more runs reached their tolerances (1730
+against 1671 of 1740). A run with a radius of gyration target needed 5 iterations instead of 26 on average.
+
+There are two things to know about them:
+
+- They add 0.03 to 0.15 ms to an iteration (more with more properties). A run that uses all of its iterations
+  with properties that are quick to calculate takes longer because of that: about a quarter longer with four such
+  properties, and between 4% and 48% longer in tests. This is a run that can not reach its targets, or a run
+  without tolerances whose targets can not be met exactly (kappa, for example). If ``numba`` is installed (see
+  the installation instructions), the substitutions are chosen with compiled code. That gives the same sequences
+  and takes back between a tenth and a half of the extra time: about a tenth with four properties that are quick
+  to calculate, and about half with six or seven. The same runs took up to 30% longer in tests. A run without
+  tolerances whose targets can be met exactly (an FCR, NCPR or hydropathy that the length allows) now usually
+  stops after a few iterations, because the guided candidates find the exact composition.
+- A sequence needs fewer mutations to reach its targets, so it stays closer to the sequence that the run started
+  from. The sequences from different runs use somewhat fewer different amino acids (14.9 against 16.0 on average in
+  the tests), and runs that start from the same sequence (``set_initial_sequence``) give sequences that are more
+  alike.
+
+Set ``enable_guided_candidates=False`` to make every candidate at random. Guided candidates are not used if
+``aa_fraction_ranges`` fixes the composition completely, because they always change the composition.
+
 **Setting Initial Sequences:**
 
 .. code-block:: python
@@ -306,8 +376,8 @@ The ``SequenceOptimizer`` provides extensive control over the optimization proce
     optimizer = goose.SequenceOptimizer(target_length=len(initial_seq), verbose=True)
     optimizer.set_initial_sequence(initial_seq)
     
-    # The optimizer will automatically calculate normalization factors
-    # based on the initial sequence for adaptive scaling
+    # The optimizer starts from this sequence. How properties are weighed against
+    # each other does not depend on how close the sequence already is to each target.
 
 If ``aa_fraction_ranges`` is set, any sequence passed to ``set_initial_sequence()`` must already satisfy those hard composition targets or bounds.
 
@@ -358,7 +428,8 @@ Behavior notes:
 - Shuffling is always safe because it preserves composition.
 - Per-residue entries constrain individual amino acids; grouped entries constrain the sum of those amino acids.
 - Constraints are checked as integer counts derived from ``target_length``.
-- Scalar targets are treated as ``(value, value)`` before count conversion. If ``value * target_length`` is not an integer, the optimizer uses the tightest feasible count window around that target.
+- A ``(low, high)`` range allows the counts that keep the fraction inside of the range. For example, ``(0.05, 0.15)`` with ``target_length=50`` allows 3 to 7 residues.
+- Scalar targets are treated as ``(value, value)`` before count conversion. If ``value * target_length`` is not an integer, the optimizer uses the tightest feasible count window around that target. The same is done for a range that no count fits inside of.
 
 Holding Specific Residues Constant
 -----------------------------------
@@ -410,19 +481,184 @@ Behavior notes:
 - The mapping form takes precedence over a starting sequence. If you supply both and they disagree at a pinned index, the mapping wins and the starting sequence is stamped to match (logged as a warning when ``verbose=True``).
 - The iterable form requires ``set_initial_sequence()``; calling ``run()`` without one raises a ``ValueError``.
 - ``fixed_positions`` combines with ``aa_fraction_ranges``. The fixed residues count toward the composition bounds, and the two constraints are checked for joint feasibility when the optimizer is constructed, so conflicts raise immediately rather than failing to converge.
-- Enabling ``fixed_positions`` routes mutation through pure-Python primitives instead of the Cython ones. Those honor the ``seed`` argument (the Cython path uses C ``rand()``, which does not), so runs become reproducible but somewhat slower.
+- Enabling ``fixed_positions`` routes mutation through pure-Python primitives instead of the Cython ones, so runs are somewhat slower. Both honor the ``seed`` argument.
 - ``get_fixed_positions()`` returns the resolved ``{index: residue}`` map, or ``None`` if the constraint is not in use.
 
 Because fixed positions reduce the search space, very tight constraints can make some targets unreachable. If a target that is normally easy stops converging, try pinning fewer positions or relaxing the tolerance.
 
+Making Several Sequences at Once
+--------------------------------
+
+``run()`` makes one sequence. To get several different sequences for the same targets, pass ``num_sequences``:
+
+.. code-block:: python
+
+    optimizer = goose.SequenceOptimizer(target_length=100, verbose=True)
+    optimizer.add_property(goose.RadiusOfGyration, target_value=26.0, tolerance=0.3)
+    optimizer.add_property(goose.FCR, target_value=0.3, tolerance=0.005)
+
+    sequences = optimizer.run(num_sequences=20)   # a list of 20 different sequences
+
+Each sequence is made by its own run, with its own random numbers, as if ``run()`` was called 20 times. The runs
+are made at the same time, and the candidates of all runs are calculated in one call. How much time that saves
+depends on the properties:
+
+- For the properties that use a network (``RadiusOfGyration``, ``EndToEndDistance``, ``FractionDisorder``,
+  ``MatchSequenceDisorder``), predicting many sequences in one call is much faster for each sequence than
+  predicting a few. In tests with 10 to 100 sequences, runs that stopped at their tolerances were 1.4 to 1.6 times
+  as fast as calling ``run()`` once for every sequence, and runs that used all of their iterations 2.5 to 2.7 times.
+- For all other properties it makes no difference in time (0.99 to 1.07 times as fast in tests), because the same
+  number of sequences is calculated either way.
+
+**Using more than one core:**
+
+``num_processes`` divides the runs over worker processes, which helps with every property:
+
+.. code-block:: python
+
+    import goose
+
+    # the sequence whose interaction map the new sequences should have
+    my_sequence = 'MEEPQSDPSVEPPLSQETFSDLWKLLPENNVLSPLPSQAMDDLMLSPDDIEQWFTEDPGPDEAPRMPEAA'
+
+    if __name__ == '__main__':
+        optimizer = goose.SequenceOptimizer(target_length=len(my_sequence), verbose=True)
+        optimizer.add_property(goose.MatchSelfIntermap, target_sequence=my_sequence, tolerance=0.1)
+
+        sequences = optimizer.run(num_sequences=12, num_processes=6)
+
+In tests on a computer with 6 fast cores (the time to start the processes is included):
+
+- 100 sequences with seven properties that used all 1,000 iterations took 69 seconds one after the other and
+  16 seconds with ``num_processes=6``.
+- 40 sequences with a radius of gyration target that used all 1,000 iterations took 115 seconds one after the
+  other, 44 seconds with ``num_sequences`` alone, and 13 seconds with ``num_processes=6``.
+- 12 sequences with ``MatchSelfIntermap`` (1,000 iterations each) took 217 seconds one after the other, 43 seconds
+  with ``num_processes=6`` and 26 seconds with ``num_processes=12`` (the computer has 12 slower cores as well).
+
+Things to know about worker processes:
+
+- Starting them takes 3 to 4 seconds for every call of ``run()``, because each process imports GOOSE. They only
+  pay off if making the sequences takes longer than about 5 seconds in total (100 sequences that took half a
+  second one after the other took 3.7 seconds with ``num_processes=6``).
+- Each process needs about 0.6 GB of memory.
+- GOOSE's own disorder properties predict on the CPU unless they are given a ``device`` (see the table of
+  disorder properties above), and GOOSE does not choose the device of a ``CustomProperty`` of yours. A property that runs
+  a network on a GPU (``cuda`` or ``mps``) is loaded onto the GPU by every worker process, and all processes then
+  share that one GPU. That takes much more memory and saves little time. In tests with a property that embeds
+  the candidates with STARLING on the GPU of a Mac (6 sequences), 6 processes needed 25 GB where one process
+  needed 4 GB, and were 1.1 to 1.2 times as fast as one process. For such a property, use ``num_sequences``
+  without ``num_processes``, and give the property a ``calculate_raw_value_batch`` (see the batch calculation of
+  a ``CustomProperty`` below), so that the candidates of all runs go to the GPU in one call (the 6 sequences were
+  then made 2.0 times as fast as one after the other).
+- In a script, the code that uses GOOSE must be under ``if __name__ == '__main__':`` as in the example. Every
+  worker process imports the script, and without that line it would run the whole script again (GOOSE raises an
+  error that says so). This is not needed in a notebook.
+- A property that you define in a notebook or an interactive session can not be found by the worker processes,
+  and an epsilon property with a ``preloaded_model`` can not be sent to them. The sequences are then made in one
+  process (a message says why if ``verbose`` is on). A ``CustomProperty`` that is defined in a file that can be
+  imported works in worker processes.
+- Never more processes are used than there are sequences. For one sequence, ``num_processes`` works in another
+  way (see below).
+
+**More than one core for one sequence:**
+
+``num_processes`` can also be used without ``num_sequences``. There is then one run, which stays in the process
+that called ``run()``, and the worker processes calculate the properties of the candidates of each iteration:
+
+.. code-block:: python
+
+    if __name__ == '__main__':
+        optimizer = goose.SequenceOptimizer(target_length=len(my_sequence), verbose=True)
+        optimizer.add_property(goose.MatchSelfIntermap, target_sequence=my_sequence, tolerance=0.1)
+
+        sequence = optimizer.run(num_processes=6)
+
+The run makes the same sequence as without ``num_processes``. Whether it is faster depends on how long the
+properties take to calculate for one sequence:
+
+- It helps for properties that take long for every sequence. Those are the interaction properties (for a
+  sequence of 100 residues, ``MeanSelfEpsilon`` and ``MeanEpsilonWithTarget`` took 1.3 milliseconds in tests,
+  ``MatchSelfIntermap`` 3.5 and ``ChemicalFingerprint`` 17) and any ``CustomProperty`` of yours that is slow.
+- It does not help for properties that take microseconds (hydropathy, FCR, NCPR, SCD and complexity took 4 to 6
+  microseconds, SHD 89), or for the properties that are calculated for all candidates in one call (kappa, the
+  properties that use a network, and a ``CustomProperty`` with ``calculate_in_batch = True``). Those stay in the
+  process of the run, so a run with only such properties does not start worker processes.
+- GOOSE times the properties at the start of the run, and only starts worker processes if they would save time. A
+  run with fast properties therefore takes as long with ``num_processes`` as without it.
+- A run uses at most one worker process for every new candidate of an iteration. With the default settings that
+  is 5 (``num_candidates - 1 + num_swap_candidates``), so a higher ``num_processes`` makes no difference unless
+  those settings are raised.
+- The run does not wait for the worker processes. It calculates everything itself for the 3 to 4 seconds that
+  they need to start, and they are not started for a run that can not take longer than about 5 seconds.
+- With ``verbose``, the last lines of the run say how many worker processes were used, or why none were.
+- The things to know about worker processes above (memory, scripts, notebooks) are the same here.
+
+In tests on the same computer (the time to start the processes is included, and every run made the same sequence
+with and without ``num_processes``):
+
+- One run with ``MatchSelfIntermap`` (102 residues, 1,000 iterations) took 17.8 seconds without ``num_processes``,
+  12.6 seconds with ``num_processes=2``, 9.6 seconds with 3 and 6.8 seconds with 6. A longer run gains more,
+  because the seconds in which the worker processes start are a smaller part of it: with 4,000 iterations it took
+  72.8 seconds without and 19.3 seconds with ``num_processes=6``.
+- The same run with a radius of gyration and an FCR target as well took 21.9 seconds without and 7.4 seconds with
+  ``num_processes=6``.
+- Runs with ``MeanSelfEpsilon`` or ``MeanEpsilonWithTarget`` (100 residues, 1,000 iterations) took 8.0 seconds
+  without and 4.7 seconds with ``num_processes=6``.
+- Runs for which no worker processes were started took the same time with ``num_processes=6`` as without it
+  (within 1% in 8 tests): six with fast properties, and two with ``MatchSelfIntermap`` that take less than 5
+  seconds (50 residues, or 100 iterations).
+- With more candidates in an iteration, a run uses more worker processes. The ``MatchSelfIntermap`` run with
+  ``num_candidates=16`` and ``num_swap_candidates=2`` used 17 of them with ``num_processes=18`` and took 9.4
+  seconds (59.8 seconds without ``num_processes``). Compared to the default settings with ``num_processes=6``,
+  it evaluated 3.4 times as many candidates in 1.4 times the time, and its error after 1,000 iterations was 11%
+  lower on average (3 runs each). These settings change which sequence a seed gives.
+
+To make several sequences for the same targets, use ``num_sequences`` together with ``num_processes`` instead of
+calling ``run(num_processes=...)`` for every sequence. Every worker process then makes whole runs, which uses the
+cores better: 12 sequences with ``MatchSelfIntermap`` took 26 seconds that way with ``num_processes=12``, and
+would take 82 seconds as 12 calls of ``run(num_processes=6)`` (6.8 seconds each).
+
+**What you get back:**
+
+- The sequences are always different from each other. Sequences of different runs have little in common (6 to
+  10% of their positions were the same in tests; two random sequences have 5%), unless a starting sequence was
+  set (``set_initial_sequence``): the runs then all start from it, and 45% of the positions were the same.
+- If a run ends with the sequence of another run, it is made again with new random numbers. If there are still
+  fewer than ``num_sequences`` different sequences after that, a ``RuntimeError`` is raised. This happens if the
+  starting sequence already meets every target, because every run then returns it.
+- An optimizer with a ``seed`` makes the same sequences every time a script is run. They do not depend on
+  ``num_processes``, with one exception: the values of a property that uses a network can differ in the last
+  digits with the number of sequences that are predicted at once, so now and then a sequence is a different
+  one with another ``num_processes``.
+- The attributes of the optimizer that describe a run (``best_sequence``, ``iteration``, ...) are not changed,
+  and the progress of all runs is shown in one bar.
+
 Multiple Properties, Weights, and Tolerances
 --------------------------------------------
 
+Properties have different units and very different numbers (an FCR error of 0.1 is
+large, an SCD error of 0.1 is small), so their raw errors can not be added up as
+they are. The optimizer divides the raw error of every property by a scale:
+
+- If the property has a ``tolerance``, the scale is the tolerance. Being two
+  tolerances away from the target counts the same for every property.
+- If the property has no tolerance, the scale is how much a single mutation
+  typically changes the property. This is estimated at the start of ``run()``
+  from 50 mutations of a starting candidate.
+
+The ``tolerance`` is an absolute error in the units of the property (``tolerance=0.05``
+for hydrophobicity means within 0.05 of the target, not within 5%). Setting a tolerance
+for every property is recommended: it tells the optimizer how precise each property
+needs to be, and it lets the optimizer stop as soon as every property is close enough.
+Because of the scales, the result does not depend on the units that a custom property
+uses, as long as its target and tolerance are in the same units.
+
 The returned sequence prioritizes meeting every property's stopping tolerance.
 Among candidates with the same feasibility, the saved best sequence minimizes
-the sum of ``weight * raw_error`` across all properties. A candidate meeting
+the sum of ``weight * raw_error / scale`` across all properties. A candidate meeting
 every tolerance cannot be replaced at the end by an infeasible candidate with
-a smaller total raw error. This also applies when early stopping is disabled;
+a smaller total error. This also applies when early stopping is disabled;
 if no candidate meets all tolerances, the best saved approximation is returned.
 
 The optimizer excels at balancing multiple competing properties simultaneously. Each property can have individual weights, tolerances, and constraint types:
@@ -444,7 +680,7 @@ The optimizer excels at balancing multiple competing properties simultaneously. 
         goose.FractionDisorder, 
         target_value=0.85, 
         weight=3.0,                    # High importance
-        tolerance=0.02,                # Very strict tolerance (2%)
+        tolerance=0.02,                # Very strict tolerance (within 0.02)
         constraint_type='minimum'  # Must be at least 85% disordered
     )
 
@@ -453,7 +689,7 @@ The optimizer excels at balancing multiple competing properties simultaneously. 
         goose.FCR, 
         target_value=0.4, 
         weight=2.0,                    # Medium-high importance
-        tolerance=0.05,                # 5% tolerance
+        tolerance=0.05,                # FCR within 0.05 of the target
     )
 
     # Secondary property - more flexible
@@ -461,7 +697,7 @@ The optimizer excels at balancing multiple competing properties simultaneously. 
         goose.NCPR, 
         target_value=-0.1, 
         weight=1.0,                    # Lower importance
-        tolerance=0.1                 # 10% tolerance - quite flexible
+        tolerance=0.1                 # NCPR within 0.1 of the target - quite flexible
     )
 
     # Compositional constraint
@@ -469,7 +705,7 @@ The optimizer excels at balancing multiple competing properties simultaneously. 
         goose.AminoAcidFractions,
         target_fractions={'G': 0.15, 'P': 0.10, 'S': 0.12},
         weight=1.5,
-        tolerance=0.03                # 3% tolerance on each amino acid
+        tolerance=0.03                # Sum of the fraction errors within 0.03
     )
 
     # Run optimization
@@ -635,7 +871,10 @@ you can enable batch calculation by setting the ``calculate_in_batch`` class att
    
    **Performance Impact:**
 
-   - ``FractionDisorder`` uses batch calculation for ~2-5× speedup with metapredict
+   - ``Kappa``, ``RadiusOfGyration``, ``EndToEndDistance``, ``MatchSequenceDisorder`` and ``FractionDisorder`` use batch calculation
+   - Values from a batch can differ slightly from the values for one sequence at a time: by up to about 0.000005 for kappa,
+     0.00002 for the radius of gyration and end-to-end distance, and 0.0001 for a disorder score. The optimizer uses the batch values.
+   - If you subclass one of these properties and change ``calculate_raw_value()``, your version is used (one sequence at a time)
    - Not all properties benefit from batch calculation
    - Single-sequence calculation is used as fallback when batch is unavailable
 
@@ -664,7 +903,7 @@ The default parameter values are chosen to provide robust performance across a w
     optimizer = goose.SequenceOptimizer(
         target_length=100,
         # Error tolerance stopping
-        error_tolerance=1e-6,           # Stop when total error below this value
+        error_tolerance=1e-6,           # Tolerance for properties added without their own tolerance
         enable_error_tolerance=True,    # Enable error tolerance early stopping
         
         # Convergence detection
@@ -675,7 +914,7 @@ The default parameter values are chosen to provide robust performance across a w
         
         # Stagnation detection
         stagnation_threshold=25,        # Iterations before considering stagnant
-        stagnation_improvement_threshold=0.005  # Minimum improvement to avoid stagnation
+        stagnation_improvement_threshold=0.005  # Not used by the optimizer at the moment
     )
 
 
@@ -713,7 +952,7 @@ The default parameter values are chosen to provide robust performance across a w
         max_norm_boost=100.0,            # Cap on recovery-only normalization boosts
         norm_boost_decay=0.95,           # Decay recovery boosts after progress resumes
         recompute_norm_on_emergency=True,
-        improvement_trend_threshold=-0.001,
+        improvement_trend_threshold=-0.0001, # Relative error trend above which a property counts as not improving
         stagnation_boost_factor=2.0,
     )
 
@@ -731,7 +970,7 @@ The default parameter values are chosen to provide robust performance across a w
         min_trend_samples=5,            # Minimum samples for trend calculation
 
         # Population diversity and reproducibility
-        elite_pool_size=3,              # Keep multiple strong parent sequences
+        elite_pool_size=1,              # More than 1 keeps multiple parent sequences
         parent_selection='weighted',    # weighted, uniform, or best
         seed=1,                         # Reproducible optimizer random state
         max_cache_size=1000,            # Bound evaluation-cache growth
@@ -740,6 +979,10 @@ The default parameter values are chosen to provide robust performance across a w
         update_interval=10,             # Update progress every N iterations
         debugging=False
     )
+
+.. note::
+
+    ``elite_pool_size`` values above 1 divide the iterations between several parent sequences. In tests on 25 optimization problems (30 runs each), pool sizes of 3 and 5 solved fewer problems within 1,000 iterations than the default of 1 (577 and 590 of 750 runs, against 651) and needed more iterations. Leave it at 1 unless you have a reason to try it.
 
 **Dynamic Configuration Methods:**
 
@@ -783,6 +1026,8 @@ Troubleshooting and Optimization Tips
 - **Increase iterations**: ``max_iterations=5000`` or higher for complex problems
 - **Enable adaptive scaling**: ``enable_adaptive_scaling=True`` (default)
 - **Increase diversity**: ``shuffle_frequency=25``, ``num_candidates=10``
+- **Add a second swap candidate**: ``num_swap_candidates=2`` when targets that depend on the order of the residues (kappa, SCD, SHD, linear profiles) are hard to reach
+- **Screen more starting sequences**: ``num_starting_candidates=1000`` gives a better start, which saves iterations on hard problems (it costs more than it saves on easy ones)
 - **Use hard composition bounds when appropriate**: ``aa_fraction_ranges`` removes composition-violating candidates before they are evaluated
 - **Check target compatibility**: Ensure properties don't fundamentally conflict
 - **Use tolerances**: Set reasonable ``tolerance`` values for each property
@@ -800,6 +1045,12 @@ Troubleshooting and Optimization Tips
 - **Optimize caching**: Check cache hit rate with ``get_cache_statistics()``
 - **Bound cache growth**: Lower ``max_cache_size`` when exploring many large candidate sets
 - **Pre-load models**: Use ``preloaded_model`` for epsilon properties
+- **Make several sequences in one call**: ``run(num_sequences=...)`` is faster than calling ``run()`` for every
+  sequence if a property uses a network, and ``num_processes`` uses more than one core (see *Making Several
+  Sequences at Once*)
+- **Use more than one core for one sequence**: ``run(num_processes=...)`` makes a run faster if its properties
+  take long to calculate for every sequence, such as ``MatchSelfIntermap`` (see *More than one core for one
+  sequence* under *Making Several Sequences at Once*)
 
 **Property Conflicts and Balancing**
 
@@ -908,7 +1159,7 @@ API Reference
 **Key Methods:**
 - ``SequenceOptimizer.add_property()``: Add properties to optimize
 - ``SequenceOptimizer.set_initial_sequence()``: Set starting sequence
-- ``SequenceOptimizer.run()``: Execute optimization
+- ``SequenceOptimizer.run()``: Execute optimization. ``run(num_sequences=...)`` makes several different sequences at the same time, and ``num_processes`` uses worker processes: the runs are divided over them, and for one sequence they calculate the properties of each iteration (see *Making Several Sequences at Once*)
 
 See Also
 --------

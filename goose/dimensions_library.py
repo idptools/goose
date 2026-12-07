@@ -97,7 +97,8 @@ def generate_dimensions_library(length, num_copies=1, rg_or_re='rg', min_rg=None
     **kwargs
         Forwarded to ``create.seq_by_rg`` or ``create.seq_by_re``. Includes
         ``attempts`` (default 200), ``allowed_error`` (default 0.5 angstroms),
-        disorder settings, ``reduce_pos_charged``, and ``exclude_aas``.
+        disorder settings (with ``device``, the device that disorder is predicted
+        on), ``reduce_pos_charged``, and ``exclude_aas``.
 
     Notes
     -----

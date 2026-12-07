@@ -13,7 +13,7 @@ def test_within_class_scores_individual_swaps(monkeypatch):
         'IAQNGCPH': [0.09, 0.10, 0.10, 0.10],
     }
 
-    def predict(sequences, version):
+    def predict(sequences, version, device):
         assert version == 2
 
         def profile(sequence):
@@ -28,7 +28,7 @@ def test_within_class_scores_individual_swaps(monkeypatch):
 
 
 def test_within_class_can_improve_prediction_at_fixed_residue(monkeypatch):
-    def predict(sequences, version):
+    def predict(sequences, version, device):
         profiles = {
             'AGI': np.array([0.6, 0.2, 0.7]),
             'IGA': np.array([0.6, 0.5, 0.7]),
@@ -46,7 +46,7 @@ def test_within_class_does_not_retry_swaps_on_plateau(monkeypatch):
     profile = np.full(len(initial), 0.2)
     scored_batches = []
 
-    def predict(sequences, version):
+    def predict(sequences, version, device):
         if isinstance(sequences, str):
             assert sequences == initial
             return profile

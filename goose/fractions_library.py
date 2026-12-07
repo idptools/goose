@@ -70,7 +70,8 @@ def generate_fractions_library(length, num_copies=1, fraction_ranges=None,
     **kwargs
         Forwarded to ``create.seq_by_fractions``, excluding amino-acid targets
         and ``return_all_sequences``. Includes ``attempts`` (default 200),
-        disorder settings, ``remaining_probabilities``, ``batch_size``, and
+        disorder settings (with ``device``, the device that disorder is predicted
+        on), ``remaining_probabilities``, ``batch_size``, and
         ``max_aa_fractions`` overrides, which also change default sweep limits.
 
     Notes

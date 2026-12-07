@@ -9,12 +9,14 @@ from itertools import islice
 import random
 import numpy as np
 import metapredict as meta
+from goose.backend import parameters
 from goose.data.defined_aa_classes import aa_classes_by_aa
 
 def optimize_disorder(input_sequence, disorder_cutoff=0.5,
                       max_iterations=100, preserve_charge_placement=True,
                       metapredict_version=3,
-                      allowed_fraction_below_cutoff=0.01):
+                      allowed_fraction_below_cutoff=0.01,
+                      device=parameters.METAPREDICT_DEFAULT_DEVICE):
     '''
     Function to optimize the disorder of a sequence. 
     Identifies regions that are below the disorder cutoff and moves residues around
@@ -34,6 +36,8 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
         The version of metapredict to use for disorder prediction. Default is 3.
     allowed_fraction_below_cutoff : float
         Fraction of residues that can be below the disorder cutoff to allow optimization. Default is 0.01.
+    device : str
+        The device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N'). Default is 'cpu'.
     
     Returns
     -------
@@ -46,7 +50,7 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
     sequence = input_sequence
     
     # get initial disorder score
-    disorder_scores = meta.predict_disorder(sequence, version=metapredict_version)
+    disorder_scores = meta.predict_disorder(sequence, version=metapredict_version, device=device)
     best_disorder_score = np.min(disorder_scores)
 
     # convert sequence to numpy array for vectorized operations
@@ -72,7 +76,7 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
     for _ in range(max_iterations):
         if not first_iteration:
             # find the region of the sequence below the disorder cutoff
-            disorder_scores = meta.predict_disorder(sequence, version=metapredict_version)
+            disorder_scores = meta.predict_disorder(sequence, version=metapredict_version, device=device)
             first_iteration = False
 
         # use vectorized operations to find top disordered indices
@@ -125,7 +129,7 @@ def optimize_disorder(input_sequence, disorder_cutoff=0.5,
         
         # check the disorder of the new sequence
         new_sequence = ''.join(sequence_list)
-        cur_disorder = meta.predict_disorder(new_sequence, version=metapredict_version)
+        cur_disorder = meta.predict_disorder(new_sequence, version=metapredict_version, device=device)
         new_disorder_min = np.min(cur_disorder)
         
         # if minimum disorder is above cutoff, return immediately
@@ -182,6 +186,7 @@ def optimize_disorder_within_class(
     max_iterations=100,
     metapredict_version=3,
     num_iter_without_improvement_stop=20,
+    device=parameters.METAPREDICT_DEFAULT_DEVICE,
 ):
     """Improve predicted disorder by swapping residues of the same class.
 
@@ -203,6 +208,9 @@ def optimize_disorder_within_class(
     num_iter_without_improvement_stop : int
         Stop after this many consecutive batches without improvement.
         Default is 20.
+    device : str
+        The device that metapredict predicts disorder on ('cpu', 'mps',
+        'cuda', or 'cuda:N'). Default is 'cpu'.
 
     Returns
     -------
@@ -214,7 +222,7 @@ def optimize_disorder_within_class(
         return np.minimum(profile, disorder_cutoff).sum(dtype=np.float64), float(np.min(profile))
 
     sequence = input_sequence
-    initial_disorder = meta.predict_disorder(sequence, version=metapredict_version)
+    initial_disorder = meta.predict_disorder(sequence, version=metapredict_version, device=device)
     best_score = score(initial_disorder)
     initial_minimum = best_score[1]
     if initial_minimum >= disorder_cutoff or max_iterations <= 0:
@@ -233,7 +241,7 @@ def optimize_disorder_within_class(
             break
 
         previous_score = best_score
-        for candidate, profile in meta.predict_disorder(candidates, version=metapredict_version):
+        for candidate, profile in meta.predict_disorder(candidates, version=metapredict_version, device=device):
             candidate_score = score(profile)
             if candidate_score[1] >= initial_minimum and candidate_score > best_score:
                 sequence, best_score = candidate, candidate_score

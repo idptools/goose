@@ -3,7 +3,10 @@ various essential tools to help GOOSE take flight
 '''
 import random
 import csv
+import re
 from numbers import Integral
+
+import torch
 
 from goose.goose_exceptions import GooseError, GooseInputError
 from goose.backend import parameters
@@ -313,6 +316,7 @@ def check_and_correct_props_kwargs(**kwargs):
                         'max_consecutive_ordered': parameters.ALLOWED_CONSECUTIVE_ORDERED,
                         'max_total_ordered': parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
                         'metapredict_version': parameters.METAPREDICT_DEFAULT_VERSION, 
+                        'device': parameters.METAPREDICT_DEFAULT_DEVICE,
                         'return_all_sequences': False, 
                         'use_weighted_probabilities': False, 
                         'custom_probabilities':None,
@@ -356,6 +360,7 @@ def check_and_correct_fracs_kwargs(**kwargs):
                         'max_total_ordered': parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
                         'max_aa_fractions': {},
                         'metapredict_version': parameters.METAPREDICT_DEFAULT_VERSION,
+                        'device': parameters.METAPREDICT_DEFAULT_DEVICE,
                         'return_all_sequences': False,
                         'batch_size': None}
 
@@ -568,6 +573,74 @@ def check_basic_parameters(num_attempts=None,
         if len(exclude) > 19:
             raise GooseInputError('Cannot exclude more than 19 amino acids.')
 
+
+
+def check_device(device):
+    '''
+    Function to check the device that metapredict predicts disorder on.
+    Returns the name of the device in the form that metapredict uses.
+
+    Parameters
+    -----------
+    device : str, int, or None
+        The device: 'cpu', 'mps' (the GPU of an Apple computer), 'cuda', or
+        'cuda:N' (a CUDA GPU, where N is the index of the GPU). An int is
+        the index of a CUDA GPU, so 0 is the same as 'cuda:0'. None is the
+        default device (parameters.METAPREDICT_DEFAULT_DEVICE).
+
+    Returns
+    --------
+    str
+        The name of the device: 'cpu', 'mps', 'cuda', or 'cuda:N'.
+
+    Raises
+    -------
+    GooseInputError
+        If the device is not one of the devices above, or if the device
+        is not available on this computer.
+    '''
+    if device is None:
+        return parameters.METAPREDICT_DEFAULT_DEVICE
+
+    valid_devices = "Device must be 'cpu', 'mps', 'cuda', or 'cuda:N' (where N is the index of a CUDA GPU)"
+
+    # an int is the index of a CUDA GPU. True and False are also ints, but they are not a device.
+    if isinstance(device, bool):
+        raise GooseInputError(f'{valid_devices}, got {device!r}.')
+    if isinstance(device, Integral):
+        if device < 0:
+            raise GooseInputError(f'{valid_devices}, got {device!r}.')
+        device = f'cuda:{device}'
+
+    if not isinstance(device, str):
+        raise GooseInputError(f'{valid_devices}, got {device!r}.')
+
+    # metapredict does not care about upper or lower case, so we don't either.
+    device = device.lower().strip()
+    # a number as a string is also the index of a CUDA GPU
+    if device.isdigit():
+        device = f'cuda:{device}'
+
+    if device == 'cpu':
+        return device
+
+    if device == 'mps':
+        # torch.backends.mps is not in old versions of PyTorch
+        if not (hasattr(torch.backends, 'mps') and torch.backends.mps.is_available()):
+            raise GooseInputError("The device 'mps' was specified, but MPS is not available on this computer.")
+        return device
+
+    if re.fullmatch(r'cuda(:\d+)?', device) is not None:
+        if not torch.cuda.is_available():
+            raise GooseInputError(f"The device '{device}' was specified, but CUDA is not available on this computer.")
+        if ':' in device:
+            num_gpus = torch.cuda.device_count()
+            if int(device.split(':')[1]) >= num_gpus:
+                raise GooseInputError(f"The device '{device}' was specified, but this computer has {num_gpus} CUDA GPU(s) "
+                                      f"(valid indices are 0 to {num_gpus - 1}).")
+        return device
+
+    raise GooseInputError(f'{valid_devices}, got {device!r}.')
 
 
 def gen_random_name():

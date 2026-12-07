@@ -103,6 +103,16 @@ GOOSE requires the package ``sparrow``. Sparrow should be downloaded automatical
 
 This will install SPARROW. **Important note**: if your attempted install of SPARROW fails, it may be because you do not have numpy or cython installed. I made them both required for installation of GOOSE, so if you install GOOSE first, you should be ok. See step 1. of Installation for instructions on installing cython and numpy. 
 
+**Optional: faster kappa calculations and guided candidates**
+
+If the package ``numba`` is installed, GOOSE compiles its kappa calculations with it, and the part of the ``SequenceOptimizer`` that chooses the guided candidates. This makes the kappa optimization several times faster (a whole request for a sequence or variant with a specific kappa was 5 to 70% faster in tests, because the disorder prediction takes most of the rest of the time). The guided candidates are chosen 2 to 4 times faster, which made runs of the ``SequenceOptimizer`` up to 13% faster in tests (2 to 6% for most of them). GOOSE works without ``numba`` and makes exactly the same sequences either way. To install it, run:
+
+.. code-block:: bash
+
+    $ pip install numba
+
+The first time GOOSE uses the compiled functions after it is installed or updated, numba compiles them, which takes one to two seconds in total. After that, they are loaded when they are first used in a Python session, which takes about a tenth of a second.
+
 
 Important Limitations
 ======================

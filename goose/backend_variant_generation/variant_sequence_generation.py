@@ -12,9 +12,10 @@ import numpy as np
 from sparrow.protein import Protein
 
 from goose.backend import parameters
-from goose.goose_exceptions import GooseInputError
+from goose.goose_exceptions import GooseInputError, GooseKappaFail
 from goose.backend.parameters import get_min_re, get_max_re, get_min_rg, get_max_rg
 from goose.backend_property_calculation.calculate_kappa import kappa_target_is_unreachable
+from goose.backend_property_calculation.calculate_properties_batch import calculate_hydropathy_batch, sequences_to_matrices, matrices_to_sequences
 from goose.backend_sequence_generation.sequence_generation import by_properties
 from goose.backend_property_optimization.optimize_kappa import optimize_kappa
 from goose.backend_sequence_generation.sequence_by_class import create_sequence_by_class
@@ -22,12 +23,15 @@ from goose.backend_property_optimization.optimize_hydropathy import optimize_hyd
 from goose.backend_variant_generation.helper_functions import (
     calculate_amino_acid_class_fractions,
     change_all_residues_within_class,
+    change_all_residues_within_class_vectorized,
     charge_compositions_support_kappa,
     check_hydropathy,
     count_charge_signs,
     decrease_res_asymmetry,
     find_hydro_range_constant_class,
+    get_class_change_hydropathy_weight,
     has_kappa_defined,
+    hydropathy_target_is_unreachable,
     increase_res_asymmetry,
     needed_charged_residues,
 )
@@ -443,6 +447,10 @@ def constant_residues_and_properties_sequence(sequence: str,
     if new_sequences is None or len(new_sequences) == 0:
         return None
 
+    # kappa of the input sequence. It is the same for every new sequence, so it is only
+    # calculated once (the first time that it is needed).
+    sequence_kappa = None
+
     all_sequences=[]
     for new_sequence in new_sequences:
         # Create final sequence by inserting constant residues back at their original positions
@@ -524,12 +532,14 @@ def constant_residues_and_properties_sequence(sequence: str,
             continue
         # check kappa
         final_sequence_protein = Protein(final_sequence)
-        if not np.isclose(final_sequence_protein.kappa, Protein(sequence).kappa, atol=parameters.MAXIMUM_KAPPA_ERROR):
+        if sequence_kappa is None:
+            sequence_kappa = Protein(sequence).kappa
+        if not np.isclose(final_sequence_protein.kappa, sequence_kappa, atol=parameters.MAXIMUM_KAPPA_ERROR):
             # optimize kappa
-            if Protein(sequence).kappa > 0:
+            if sequence_kappa > 0:
                 final_sequence = optimize_kappa(
                     [final_sequence],
-                    target_kappa=Protein(sequence).kappa,
+                    target_kappa=sequence_kappa,
                     num_iterations=1000,
                     convert_input_seq_to_matrix=True,
                     inputting_matrix=False,
@@ -562,7 +572,8 @@ def constant_residues_and_properties_sequence(sequence: str,
 
 def constant_properties_and_class_sequence(sequence: str,
                                         kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR,
-                                        hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR) -> str:
+                                        hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
+                                        return_all_sequences: bool = False) -> str:
     '''
     Generate a new sequence where the fractions of amino acids by class
     are constant but their position is not constrained. The returned
@@ -576,12 +587,18 @@ def constant_properties_and_class_sequence(sequence: str,
         Acceptable difference for kappa optimization.
     hydropathy_tolerance : float
         Acceptable difference for hydropathy optimization.    
+    return_all_sequences : bool
+        Several sequences are made each time this function is used, but only one of
+        them is returned. If True, a list of all of the sequences that have the correct
+        hydropathy and kappa is returned instead. This is useful when more than one
+        variant is needed. Default is False.
     
     Returns:
     --------
     str or None
         If the variant generation fails, None is returned.
         If successful, a new protein sequence with the same hydropathy, kappa, and amino acid class fractions is returned.
+        If return_all_sequences is True, a list of sequences is returned.
     
     '''
     # get starting hydrpathy and kappa
@@ -609,6 +626,9 @@ def constant_properties_and_class_sequence(sequence: str,
     )
 
     # now use within class hydropathy optimization to get the hydropathy correct.
+    # other_sequences holds the other sequences that have the correct hydropathy,
+    # which are only used if return_all_sequences is True.
+    other_sequences = []
     for _ in range(2):
         new_sequence = optimize_hydropathy_within_class(
             new_sequence,
@@ -618,6 +638,9 @@ def constant_properties_and_class_sequence(sequence: str,
             only_return_within_tolerance=False
         )
         if isinstance(new_sequence, list) and len(new_sequence) > 0:
+            if return_all_sequences:
+                other_sequences = [seq for seq in new_sequence[1:]
+                                   if check_hydropathy(seq, target_hydropathy, hydropathy_tolerance)]
             new_sequence = new_sequence[0]
 
         if check_hydropathy(new_sequence, target_hydropathy, hydropathy_tolerance):
@@ -628,28 +651,42 @@ def constant_properties_and_class_sequence(sequence: str,
             # if still not within tolerance, return None
             return None
 
-    # finally, optimize kappa to get it to the original kappa
-    if original_kappa > 0:
-        new_sequence = optimize_kappa(
-            [new_sequence],
-            target_kappa=original_kappa,
-            num_iterations=1000,
-            convert_input_seq_to_matrix=True,
-            inputting_matrix=False,
-            kappa_tolerance=kappa_tolerance,
-            only_return_within_tolerance=True,
-            return_when_num_hit=1,
-            avoid_shuffle=False,
-            num_copies=10
-        )
-        # if we don't have a sequence within kappa tolerance, return None. 
-        if new_sequence is None or len(new_sequence) == 0:
-            return None
-    
-    # Get the first sequence from the list
-    if isinstance(new_sequence, list) and len(new_sequence) > 0:
-        new_sequence = new_sequence[0]
-    return new_sequence
+    # finally, optimize kappa to get it to the original kappa. If return_all_sequences
+    # is True, this is done for every sequence that has the correct hydropathy.
+    final_sequences = []
+    for cur_sequence in [new_sequence] + other_sequences:
+        if original_kappa > 0:
+            cur_sequence = optimize_kappa(
+                [cur_sequence],
+                target_kappa=original_kappa,
+                num_iterations=1000,
+                convert_input_seq_to_matrix=True,
+                inputting_matrix=False,
+                kappa_tolerance=kappa_tolerance,
+                only_return_within_tolerance=True,
+                return_when_num_hit=1,
+                avoid_shuffle=False,
+                num_copies=10
+            )
+            # if we don't have a sequence within kappa tolerance, we can't use this sequence.
+            if cur_sequence is None or len(cur_sequence) == 0:
+                continue
+            # Get the first sequence from the list
+            cur_sequence = cur_sequence[0]
+            # Optimizing kappa changes the order of the residues, which can change the
+            # calculated hydropathy by a tiny amount because of floating point rounding.
+            # This matters for sequences that are right at the hydropathy tolerance, which
+            # is more likely for the extra sequences that are used if return_all_sequences is True.
+            if return_all_sequences and not check_hydropathy(cur_sequence, target_hydropathy, hydropathy_tolerance):
+                continue
+        final_sequences.append(cur_sequence)
+
+    # if we don't have any sequences, return None.
+    if len(final_sequences) == 0:
+        return None
+    if return_all_sequences:
+        return final_sequences
+    return final_sequences[0]
 
 
 def constant_properties_and_class_by_order_sequence(input_sequence: str,
@@ -708,6 +745,66 @@ def constant_properties_and_class_by_order_sequence(input_sequence: str,
         return None
     
     return variant_sequence
+
+
+def constant_properties_and_class_by_order_sequences(input_sequence: str,
+                                    num_sequences: int,
+                                    hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR) -> list:
+    """
+    Generate many variants of the input sequence at once that maintain the same number and order of residues by class.
+
+    This makes many sequences where every residue is changed to a different residue in
+    the same class and keeps the ones that have the same hydropathy as the input sequence.
+    This is much faster than making one sequence at a time and optimizing its hydropathy
+    (see constant_properties_and_class_by_order_sequence).
+    
+    Parameters:
+    ----------
+    input_sequence : str
+        The input protein sequence to be modified.
+    num_sequences : int
+        The number of sequences to generate.
+    hydropathy_tolerance : float, default=0.07
+        Acceptable difference for hydropathy optimization.     
+
+    Returns:
+    --------
+    list
+        List of sequences (without duplicates) with the same number and order of residues by class.
+        The list can have fewer than num_sequences sequences. It is empty if the hydropathy of the
+        input sequence can not be matched when every residue is changed.
+
+    """
+    # Get the hydropathy, this is the only thing we need to match after modifying residues.
+    target_hydropathy = Protein(input_sequence).hydrophobicity
+    seq_array = sequences_to_matrices([input_sequence])[0]
+
+    # figure out how to choose the new residues so that the sequences have the correct hydropathy on average.
+    hydropathy_weight = get_class_change_hydropathy_weight(seq_array, target_hydropathy, hydropathy_tolerance)
+    # if the hydropathy can't be matched when every residue is changed, we can't make any sequences.
+    if hydropathy_weight is None:
+        return []
+
+    # a dict is used to keep the sequences in the order they were made without duplicates.
+    variant_sequences = {}
+    # make more sequences than we need because not all of them will have the correct hydropathy.
+    # The number made at once is limited so that we don't use too much memory.
+    max_to_make = 4000
+    num_to_make = min(max(4 * num_sequences, 16), max_to_make)
+    for _ in range(10):
+        candidates = change_all_residues_within_class_vectorized(seq_array, num_to_make, hydropathy_weight)
+        hydropathy_error = np.abs(calculate_hydropathy_batch(candidates) - target_hydropathy)
+        candidates = candidates[hydropathy_error <= hydropathy_tolerance]
+        for candidate in matrices_to_sequences(candidates[:num_sequences]):
+            # use the same hydropathy check that is used for the other variants.
+            if check_hydropathy(candidate, target_hydropathy, hydropathy_tolerance):
+                variant_sequences[candidate] = True
+        if len(variant_sequences) >= num_sequences:
+            break
+        # if we don't have enough sequences yet, make more of them the next time.
+        num_to_make = min(4 * num_to_make, max_to_make)
+
+    return list(variant_sequences)[:num_sequences]
     
     
 def change_hydropathy_constant_class_sequence(sequence: str,
@@ -766,6 +863,7 @@ def change_fcr_minimize_class_changes_sequence(
     min_kappa_fcr: float = 0.0,
     min_kappa_charge_balance: float = 0.0,
     preserve_kappa: bool = True,
+    raise_if_kappa_fails: bool = False,
 ) -> str:
     '''
     Generate a variant with altered FCR while keeping the same order
@@ -791,6 +889,10 @@ def change_fcr_minimize_class_changes_sequence(
         Minimum FCR - abs(NCPR) in both charge compositions for kappa preservation.
     preserve_kappa : bool
         Match the original kappa when the charge compositions are eligible.
+    raise_if_kappa_fails : bool
+        If kappa optimization does not reach the original kappa, None is returned.
+        If True, GooseKappaFail is raised instead so that the variant generator can tell
+        that the variant could not be made because of kappa. Default is False.
     
     Returns:
     --------
@@ -906,6 +1008,9 @@ def change_fcr_minimize_class_changes_sequence(
                 avoid_shuffle=True, num_copies=10,
             )
             if not adjusted:
+                # the kappa optimization did not reach the original kappa.
+                if raise_if_kappa_fails:
+                    raise GooseKappaFail('Kappa optimization did not reach the original kappa.')
                 return None
             sequence = adjusted[0]
 
@@ -972,7 +1077,9 @@ def validate_kappa_target(target_kappa):
 
 def change_kappa_sequence(sequence,
                            target_kappa,
-                           kappa_tolerance=parameters.MAXIMUM_KAPPA_ERROR):
+                           kappa_tolerance=parameters.MAXIMUM_KAPPA_ERROR,
+                           return_all_sequences=False,
+                           raise_if_kappa_fails=False):
     '''
     Generate a sequence with a different kappa value. 
 
@@ -984,6 +1091,15 @@ def change_kappa_sequence(sequence,
         Target kappa value to achieve.
     kappa_tolerance : float, default=0.03
         Acceptable difference for kappa optimization.
+    return_all_sequences : bool, default=False
+        Several copies of the sequence are optimized at the same time, but only the one
+        closest to the target kappa is returned. If True, a list of all of the copies that
+        are within kappa_tolerance of the target kappa is returned instead (the list can
+        have copies that are the same). This is useful when more than one variant is needed.
+    raise_if_kappa_fails : bool, default=False
+        If kappa optimization does not reach the target kappa, None is returned.
+        If True, GooseKappaFail is raised instead so that the variant generator can tell
+        that the variant could not be made because of kappa.
     '''
     validate_kappa_target(target_kappa)
     if not has_kappa_defined(sequence):
@@ -1001,7 +1117,13 @@ def change_kappa_sequence(sequence,
         num_copies=10
     )
     if sequence is None or len(sequence) == 0:
+        # the kappa optimization did not reach the target kappa.
+        if raise_if_kappa_fails:
+            raise GooseKappaFail('Kappa optimization did not reach the target kappa.')
         return None
+    # return every sequence that is within tolerance if all sequences were requested.
+    if return_all_sequences:
+        return sequence
     if isinstance(sequence, list) and len(sequence) > 0:
         sequence = sequence[0]
     return sequence
@@ -1013,7 +1135,8 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
                              target_NCPR: float = None,
                              max_iterations: int = 1000,
                              hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
-                             kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR) -> str:
+                             kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR,
+                             raise_if_kappa_fails: bool = False) -> str:
     """
     Generate a minimal variant of the input sequence that optimizes hydropathy and kappa.
     
@@ -1036,6 +1159,10 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
     kappa_tolerance : float, default=0.03
         set by parameters.MAXIMUM_KAPPA_ERROR
         Acceptable difference for kappa optimization.
+    raise_if_kappa_fails : bool, default=False
+        If kappa optimization does not reach the target kappa, None is returned.
+        If True, GooseKappaFail is raised instead so that the variant generator can tell
+        that the variant could not be made because of kappa.
 
     Returns:
     --------
@@ -1190,6 +1317,11 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
         
         # check hydropathy again after minimal changes
         if not check_hydropathy(input_sequence, target_hydropathy, hydropathy_tolerance):
+            # The charged residues are not changed by optimize_hydropathy. If the target hydropathy
+            # can not be reached by changing the other residues, we can't make this variant. Checking
+            # this first avoids using every iteration of the optimization just to find that out.
+            if hydropathy_target_is_unreachable(input_sequence, target_hydropathy, hydropathy_tolerance):
+                return None
            # use optimize_hydropathy function
             input_sequence = optimize_hydropathy(
                 [input_sequence],
@@ -1214,6 +1346,9 @@ def change_properties_minimize_differences_sequence(input_sequence: str,
             convert_input_seq_to_matrix=True, return_when_num_hit=1,
             avoid_shuffle=True, num_copies=10,
         )
+        # the kappa optimization did not reach the target kappa.
+        if not optimized and raise_if_kappa_fails:
+            raise GooseKappaFail('Kappa optimization did not reach the target kappa.')
         return optimized[0] if optimized else None
     
     return input_sequence
@@ -1228,7 +1363,9 @@ def change_any_properties_sequence(sequence,
                                  target_kappa: float = None,
                                  hydropathy_tolerance: float = parameters.MAXIMUM_HYDRO_ERROR,
                                  kappa_tolerance: float = parameters.MAXIMUM_KAPPA_ERROR,
-                                 max_iterations: int = 5000) -> str:
+                                 max_iterations: int = 5000,
+                                 return_all_sequences: bool = False,
+                                 raise_if_kappa_fails: bool = False) -> str:
     '''
     Generate a variant with altered FCR, NCPR, hydropathy, and kappa while keeping the same order
     and number of residues by class as much as is possible.
@@ -1251,11 +1388,21 @@ def change_any_properties_sequence(sequence,
         Acceptable difference for kappa optimization.
     max_iterations : int, default=5000
         Maximum number of iterations for optimization algorithms.
+    return_all_sequences : bool, default=False
+        If kappa needs to be optimized at the end, several copies of the sequence are
+        optimized at the same time but only the one closest to the target kappa is returned.
+        If True, a list of all of the copies that are within kappa_tolerance of the target
+        kappa is returned instead. This is useful when more than one variant is needed.
+    raise_if_kappa_fails : bool, default=False
+        If kappa optimization does not reach the kappa that is needed, None is returned.
+        If True, GooseKappaFail is raised instead so that the variant generator can tell
+        that the variant could not be made because of kappa.
     
     Returns:
     --------
     str
         Protein sequence with altered properties while maintaining class structure. 
+        A list of sequences if return_all_sequences is True and kappa was optimized at the end.
     '''
     
     # Step 1: Calculate initial properties
@@ -1274,7 +1421,8 @@ def change_any_properties_sequence(sequence,
                                            target_NCPR=target_NCPR,
                                            hydropathy_tolerance=hydropathy_tolerance,
                                            kappa_tolerance=kappa_tolerance,
-                                           preserve_kappa=not explicit_kappa)
+                                           preserve_kappa=not explicit_kappa,
+                                           raise_if_kappa_fails=raise_if_kappa_fails)
     if sequence is None:
         return None
     kappa_defined = has_kappa_defined(sequence)
@@ -1299,6 +1447,11 @@ def change_any_properties_sequence(sequence,
 
     # check hydropathy again after minimal changes
     if not check_hydropathy(sequence, target_hydropathy, hydropathy_tolerance):
+        # The charged residues are not changed by optimize_hydropathy. If the target hydropathy
+        # can not be reached by changing the other residues, we can't make this variant. Checking
+        # this first avoids using every iteration of the optimization just to find that out.
+        if hydropathy_target_is_unreachable(sequence, target_hydropathy, hydropathy_tolerance):
+            return None
         # use optimize_hydropathy function
         sequence = optimize_hydropathy(
             [sequence],
@@ -1324,6 +1477,12 @@ def change_any_properties_sequence(sequence,
                 return_when_num_hit=1, inputting_matrix=False,
                 convert_input_seq_to_matrix=True, num_copies=10,
             )
+            # return every sequence that is within tolerance if all sequences were requested.
+            if optimized and return_all_sequences:
+                return optimized
+            # the kappa optimization did not reach the target kappa.
+            if not optimized and raise_if_kappa_fails:
+                raise GooseKappaFail('Kappa optimization did not reach the target kappa.')
             return optimized[0] if optimized else None
     return sequence
 

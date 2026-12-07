@@ -95,6 +95,12 @@ def sequence(length, **kwargs):
     metapredict_version : int, optional
         Version of MetaPredict to use for disorder prediction. Default is 3.
 
+    device : str, optional
+        Device that MetaPredict predicts disorder on: 'cpu', 'mps' (the GPU
+        of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index
+        N). Default is 'cpu', which is the fastest for the few sequences
+        that GOOSE checks at a time.
+
     max_consecutive_ordered : int, optional
         Maximum number of consecutive ordered residues allowed. Default from
         parameters module.
@@ -134,7 +140,9 @@ def sequence(length, **kwargs):
     GooseInputError
         If invalid parameters are provided.
     GooseFail
-        If sequence generation fails after all attempts.
+        If sequence generation fails after all attempts. Also raised without
+        using all attempts if FCR and NCPR are specified and no order of the
+        charged residues can have the specified kappa.
 
     Examples
     --------
@@ -170,7 +178,7 @@ def sequence(length, **kwargs):
     goose_tools.check_valid_kwargs(kwargs, ['FCR','NCPR', 'hydropathy', 'kappa', 'disorder_cutoff',
                                   'attempts', 'exclude', 'use_weighted_probabilities', 
                                   'strict_disorder', 'return_all_sequences', 'custom_probabilities', 
-                                  'metapredict_version', 'max_consecutive_ordered',
+                                  'metapredict_version', 'device', 'max_consecutive_ordered',
                                   'max_total_ordered', 'batch_size',
                                   'hydropathy_tolerance', 'kappa_tolerance',
                                   'max_hydropathy_iterations', 'max_kappa_iterations'])
@@ -196,6 +204,9 @@ def sequence(length, **kwargs):
                             custom_probabilities=kwargs['custom_probabilities'],
                             exclude=kwargs['exclude'])
 
+    # Validate the device for disorder prediction (it must be available on this computer)
+    kwargs['device'] = goose_tools.check_device(kwargs['device'])
+
     # Generate the sequence using the backend sequence generation engine
     generated_seq = sequence_generation.by_properties(length, fcr=kwargs['FCR'], 
                                                         ncpr=kwargs['NCPR'], 
@@ -215,7 +226,8 @@ def sequence(length, **kwargs):
                                                         hydropathy_tolerance=kwargs['hydropathy_tolerance'],
                                                         kappa_tolerance=kwargs['kappa_tolerance'],
                                                         max_hydropathy_iterations=kwargs['max_hydropathy_iterations'],
-                                                        max_kappa_iterations=kwargs['max_kappa_iterations'])
+                                                        max_kappa_iterations=kwargs['max_kappa_iterations'],
+                                                        device=kwargs['device'])
         
     # Check if sequence generation failed and raise appropriate error
     if generated_seq is None:
@@ -282,6 +294,12 @@ def seq_by_fractions(length, **kwargs):
     metapredict_version : int, optional
         Version of MetaPredict to use for disorder prediction. Default is 3.
 
+    device : str, optional
+        Device that MetaPredict predicts disorder on: 'cpu', 'mps' (the GPU
+        of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index
+        N). Default is 'cpu', which is the fastest for the few sequences
+        that GOOSE checks at a time.
+
     max_consecutive_ordered : int, optional
         Maximum number of consecutive ordered residues allowed.
 
@@ -337,7 +355,7 @@ def seq_by_fractions(length, **kwargs):
                                  'A','C','D','E','F','G','H','I','K','L','M','N',
                                  'P','Q','R','S','T','V','W','Y', 
                                  'return_all_sequences', 'metapredict_version',
-                                  'batch_size'])
+                                  'device', 'batch_size'])
 
 
     # Validate and correct parameter values, setting defaults where needed
@@ -366,6 +384,9 @@ def seq_by_fractions(length, **kwargs):
                             batch_size=kwargs['batch_size'],
                             custom_probabilities=kwargs['remaining_probabilities'])
 
+    # Validate the device for disorder prediction (it must be available on this computer)
+    kwargs['device'] = goose_tools.check_device(kwargs['device'])
+
     
     # Generate the sequence using the backend fraction-based generation engine
     generated_seq = sequence_generation.by_fractions(length,fractions=fractions,
@@ -377,7 +398,8 @@ def seq_by_fractions(length, **kwargs):
                                                      max_total_ordered=kwargs['max_total_ordered'],
                                                      metapredict_version=kwargs['metapredict_version'],
                                                      return_all_sequences=kwargs['return_all_sequences'],
-                                                     batch_size = kwargs['batch_size'])
+                                                     batch_size = kwargs['batch_size'],
+                                                     device=kwargs['device'])
 
     # Return the generated sequence (no need to check for None as backend handles this)
     return generated_seq
@@ -440,7 +462,8 @@ def seq_by_classes(length: int,
                     max_consecutive_ordered=parameters.ALLOWED_CONSECUTIVE_ORDERED,
                     max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
                     remaining_probabilities=None,
-                    max_class_fractions=None):
+                    max_class_fractions=None,
+                    device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Generate a disordered sequence with specified amino acid class fractions.
 
@@ -506,6 +529,11 @@ def seq_by_classes(length: int,
         Keys should be class names ('aromatic', 'aliphatic', 'polar', 'positive',
         'negative', 'glycine', 'proline', 'cysteine', 'histidine'), values should
         be floats between 0 and 1. If not specified, default GOOSE thresholds are used.
+    device : str, optional
+        Device that MetaPredict predicts disorder on: 'cpu', 'mps' (the GPU
+        of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index
+        N). Default is 'cpu', which is the fastest for the few sequences
+        that GOOSE checks at a time.
 
     Returns
     -------
@@ -566,6 +594,9 @@ def seq_by_classes(length: int,
                         max_total_ordered=max_total_ordered,
                         custom_probabilities=remaining_probabilities)
 
+    # Validate the device for disorder prediction (it must be available on this computer)
+    device = goose_tools.check_device(device)
+
     # Generate the sequence using the backend class-based generation engine
     generated_seq = sequence_generation.by_class(length, 
         aromatic_fraction=aromatic,
@@ -581,7 +612,8 @@ def seq_by_classes(length: int,
         disorder_cutoff=disorder_cutoff, metapredict_version=metapredict_version,
         max_consecutive_ordered=max_consecutive_ordered,
         max_total_ordered=max_total_ordered,
-        remaining_probabilities=remaining_probabilities)
+        remaining_probabilities=remaining_probabilities,
+        device=device)
 
     # Check if sequence generation failed and raise appropriate error
     if generated_seq is None:
@@ -604,7 +636,8 @@ def seq_by_re(length, objective_re, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
             metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
             max_consecutive_ordered=parameters.ALLOWED_CONSECUTIVE_ORDERED,
             max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
-            cutoff=None):
+            cutoff=None,
+            device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Generate a disordered sequence with a specified end-to-end distance (Re).
 
@@ -645,6 +678,11 @@ def seq_by_re(length, objective_re, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
     cutoff : float, optional
         Legacy parameter name for disorder cutoff. If provided, it will override
         the default disorder_cutoff value.
+    device : str, optional
+        Device that MetaPredict predicts disorder on: 'cpu', 'mps' (the GPU
+        of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index
+        N). Default is 'cpu', which is the fastest for the few sequences
+        that GOOSE checks at a time.
 
     Returns
     -------
@@ -698,6 +736,9 @@ def seq_by_re(length, objective_re, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
                             max_consecutive_ordered=max_consecutive_ordered,
                             max_total_ordered=max_total_ordered,
                             exclude=exclude_aas)
+
+    # Validate the device for disorder prediction (it must be available on this computer)
+    device = goose_tools.check_device(device)
     
     # Generate the sequence using the backend dimensional constraint engine
     sequence = sequence_generation.by_dimensions(
@@ -710,7 +751,8 @@ def seq_by_re(length, objective_re, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
         disorder_cutoff=disorder_cutoff,
         metapredict_version=metapredict_version,
         max_consecutive_ordered=max_consecutive_ordered,
-        max_total_ordered=max_total_ordered
+        max_total_ordered=max_total_ordered,
+        device=device
        )
     return sequence
 
@@ -721,7 +763,8 @@ def seq_by_rg(length, objective_rg, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
             metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
             max_consecutive_ordered=parameters.ALLOWED_CONSECUTIVE_ORDERED,
             max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
-            cutoff=None):
+            cutoff=None,
+            device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Generate a disordered sequence with a specified radius of gyration (Rg).
 
@@ -762,6 +805,11 @@ def seq_by_rg(length, objective_rg, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
     cutoff : float, optional
         Legacy parameter name for disorder cutoff. If provided, it will override
         the default disorder_cutoff value.
+    device : str, optional
+        Device that MetaPredict predicts disorder on: 'cpu', 'mps' (the GPU
+        of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index
+        N). Default is 'cpu', which is the fastest for the few sequences
+        that GOOSE checks at a time.
 
     Returns
     -------
@@ -815,6 +863,9 @@ def seq_by_rg(length, objective_rg, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
                             max_consecutive_ordered=max_consecutive_ordered,
                             max_total_ordered=max_total_ordered,
                             exclude=exclude_aas)
+
+    # Validate the device for disorder prediction (it must be available on this computer)
+    device = goose_tools.check_device(device)
     
     # Generate the sequence using the backend dimensional constraint engine
     sequence = sequence_generation.by_dimensions(
@@ -827,7 +878,8 @@ def seq_by_rg(length, objective_rg, allowed_error=parameters.MAXIMUM_RG_RE_ERROR
         disorder_cutoff=disorder_cutoff,
         metapredict_version=metapredict_version,
         max_consecutive_ordered=max_consecutive_ordered,
-        max_total_ordered=max_total_ordered
+        max_total_ordered=max_total_ordered,
+        device=device
        )
     return sequence
 
@@ -888,9 +940,22 @@ def variant(sequence,
         **General parameters**
 
         - num_attempts (int): Number of attempts to generate variant (default: 100)
+        - num_variants (int): Number of variants to generate (default: 1). If more than 1,
+          a list of variants without duplicates is returned (the input sequence is never
+          one of them). Generating several variants in one call is much faster than calling
+          the function once for each variant. GOOSE keeps going until it has enough variants
+          or until num_attempts attempts do not find any new variants.
+        - allow_fewer_variants (bool): Whether to return the variants that were generated if
+          fewer than num_variants could be generated (default: False). By default, an error
+          is raised if GOOSE cannot generate num_variants variants. If True, the variants that
+          were generated are returned instead, so the list can have fewer than num_variants
+          variants. An error is still raised if no variants could be generated.
         - strict_disorder (bool): Whether to use strict disorder checking (default: False)
         - disorder_cutoff (float): Disorder cutoff threshold (default: from parameters)
         - metapredict_version (int): MetaPredict version to use (default: 3)
+        - device (str): Device that MetaPredict predicts disorder on: 'cpu', 'mps' (the GPU
+          of an Apple computer), 'cuda', or 'cuda:N' (the CUDA GPU with index N). The default
+          is 'cpu', which is the fastest for the few sequences that GOOSE checks at a time.
         - hydropathy_tolerance (float): Hydropathy tolerance (default: from parameters)
         - kappa_tolerance (float): Kappa tolerance (default: from parameters)
         
@@ -925,8 +990,10 @@ def variant(sequence,
 
     Returns
     -------
-    str
-        Generated variant sequence as a string.
+    str or list
+        Generated variant sequence as a string. If num_variants is greater than 1,
+        a list of num_variants variant sequences. The list can have fewer variants
+        (but always at least one) if allow_fewer_variants is True.
 
     Raises
     ------
@@ -937,7 +1004,13 @@ def variant(sequence,
         - Missing required parameters for the specified variant type
         - Invalid parameter values
     GooseFail
-        If variant generation fails after all attempts.
+        If variant generation fails after all attempts. This includes when fewer
+        than num_variants variants could be generated, unless allow_fewer_variants is
+        True and at least one variant was generated. For the variants that optimize
+        kappa ('change_kappa', 'change_fcr_minimize_class_changes',
+        'change_properties_minimize_differences', and 'change_any_properties'), GOOSE
+        stops before all of the attempts are used if the first 5 kappa optimizations
+        all fail, because each kappa optimization that fails can take a long time.
 
     Examples
     --------
@@ -952,6 +1025,13 @@ def variant(sequence,
     >>> 
     >>> # Generate variant with constant properties but different sequence
     >>> variant = variant(original, 'constant_properties', num_attempts=50)
+    >>> 
+    >>> # Generate 10 different variants in one call
+    >>> variants = variant(original, 'constant_properties_and_class', num_variants=10)
+    >>> 
+    >>> # Get up to 10 different variants, even if fewer than 10 can be generated
+    >>> variants = variant(original, 'constant_properties_and_class', num_variants=10,
+    ...                   allow_fewer_variants=True)
     
     Notes
     -----
@@ -1007,9 +1087,23 @@ def variant(sequence,
         'disorder_cutoff': kwargs.get('disorder_cutoff', parameters.DISORDER_THRESHOLD),
         'metapredict_version': kwargs.get('metapredict_version', parameters.METAPREDICT_DEFAULT_VERSION),
         'hydropathy_tolerance': kwargs.get('hydropathy_tolerance', parameters.MAXIMUM_HYDRO_ERROR),
-        'kappa_tolerance': kwargs.get('kappa_tolerance', parameters.MAXIMUM_KAPPA_ERROR)
+        'kappa_tolerance': kwargs.get('kappa_tolerance', parameters.MAXIMUM_KAPPA_ERROR),
+        # the device for disorder prediction must be available on this computer (None is the default device)
+        'device': goose_tools.check_device(kwargs.get('device'))
     }
     
+    # check the number of variants to generate.
+    num_variants = kwargs.get('num_variants', 1)
+    if isinstance(num_variants, bool) or not isinstance(num_variants, int):
+        raise goose_exceptions.GooseInputError(f'num_variants must be an integer, but a {type(num_variants)} was passed.')
+    if num_variants < 1:
+        raise goose_exceptions.GooseInputError(f'num_variants must be at least 1, but {num_variants} was passed.')
+
+    # check if the variants that were generated should be returned if there are fewer than num_variants.
+    allow_fewer_variants = kwargs.get('allow_fewer_variants', False)
+    if not isinstance(allow_fewer_variants, bool):
+        raise goose_exceptions.GooseInputError(f'allow_fewer_variants must be True or False, but {allow_fewer_variants} was passed.')
+
     # Create VariantGenerator instance with common parameters
     generator = VariantGenerator(**common_params)
     
@@ -1065,8 +1159,36 @@ def variant(sequence,
     if method is None:
         raise goose_exceptions.GooseInputError(f'Method {method_name} not found in VariantGenerator')
 
+    # What to tell the user if GOOSE stopped trying to make a variant because kappa
+    # optimization kept failing. More attempts do not help in that case.
+    kappa_failed_message = ('Kappa optimization could not reach the kappa that the variant needs to have, so GOOSE '
+                            'stopped trying. Try adjusting the target values or increasing kappa_tolerance.')
+
     # Call the appropriate backend method and handle potential errors
     try:
+        # if more than one variant was requested, the variants are generated together.
+        if num_variants > 1:
+            result = generator.generate_variants(method_name, num_variants, **method_args)
+            if len(result) < num_variants:
+                # If allow_fewer_variants is True, return the variants that were generated.
+                # If no variants were generated, there is nothing to return, so we still fail.
+                if allow_fewer_variants and len(result) > 0:
+                    return result
+                if generator.kappa_optimization_failed:
+                    raise goose_exceptions.GooseFail(
+                        f'Only generated {len(result)} of the {num_variants} requested variants of type {variant_type}. '
+                        f'{kappa_failed_message}')
+                # let the user know how to get the variants that were generated (if there are any).
+                if len(result) > 0:
+                    raise goose_exceptions.GooseFail(
+                        f'Only generated {len(result)} of the {num_variants} requested variants of type {variant_type}. '
+                        f'Try increasing num_attempts or requesting fewer variants. To get the variants that were '
+                        f'generated instead of this error, set allow_fewer_variants to True.')
+                raise goose_exceptions.GooseFail(
+                    f'Only generated {len(result)} of the {num_variants} requested variants of type {variant_type}. '
+                    f'Try increasing num_attempts or requesting fewer variants.')
+            return result
+
         result = method(**method_args)
         
         # Check if variant generation failed
@@ -1078,6 +1200,8 @@ def variant(sequence,
                     f'Failed to generate an NCPR variant after {common_params["num_attempts"]} attempts. '
                     f'Adjust target_NCPR or the disorder criteria, or increase {budget}.'
                 )
+            if generator.kappa_optimization_failed:
+                raise goose_exceptions.GooseFail(f'Failed to generate variant of type {variant_type}. {kappa_failed_message}')
             raise goose_exceptions.GooseFail(f'Failed to generate variant of type {variant_type}. Try adjusting parameters or increasing num_attempts.')
         
         return result

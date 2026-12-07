@@ -5,7 +5,13 @@ This will allow easier updating of networks as they become better over time.
 '''
 
 
+import torch
 from sparrow import Protein as pr
+
+# The functions below that run one of the networks from sparrow are decorated with
+# torch.no_grad(). The networks are only used to make predictions here, so torch does not
+# need to keep track of gradients. The predictions are exactly the same without it and
+# take a little over half the time.
 
 
 def _positive_runs(scores, threshold):
@@ -32,6 +38,7 @@ def _signal_locations(sequence, scores, minimum_length):
     return locations
 
 
+@torch.no_grad()
 def get_helical_regions(sequence):
     '''
     function that returns amino acid coordinates 
@@ -50,6 +57,7 @@ def get_helical_regions(sequence):
     return [[start + 1, end] for start, end in _positive_runs(scores, 0.5)]
 
 
+@torch.no_grad()
 def predict_mitochondrial_localization(sequence, return_raw=False):
     '''
     function for predicting mitochondrial localization sequences.
@@ -77,6 +85,7 @@ def predict_mitochondrial_localization(sequence, return_raw=False):
     return {sequence[start:end]: [start + 1, end + 1]}
 
 
+@torch.no_grad()
 def predict_NES(sequence, return_raw=False):
     '''
     function for predicting NES
@@ -101,6 +110,7 @@ def predict_NES(sequence, return_raw=False):
     return _signal_locations(sequence, scores, minimum_length=5)
 
 
+@torch.no_grad()
 def predict_NLS(sequence, return_raw=False):
     '''
     function for predicting NLS
@@ -125,6 +135,7 @@ def predict_NLS(sequence, return_raw=False):
     return _signal_locations(sequence, scores, minimum_length=5)
 
 
+@torch.no_grad()
 def predict_phosphosites(sequence, return_sites=True):
     '''
     function for predicting phosphosites
@@ -149,6 +160,7 @@ def predict_phosphosites(sequence, return_sites=True):
     Y=seq.predictor.tyrosine_phosphorylation(return_sites_only=return_sites)
     return {'S':S,'T':T,'Y':Y}
 
+@torch.no_grad()
 def predict_TAD(sequence, return_raw=False):
     '''
     function for predicting TADs
@@ -173,6 +185,7 @@ def predict_TAD(sequence, return_raw=False):
     return _signal_locations(sequence, scores, minimum_length=6)
 
 
+@torch.no_grad()
 def predict_polymer_props(sequence):
     '''
     function for predicting polymer properties

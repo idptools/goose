@@ -41,6 +41,41 @@ class MatrixManipulation:
         return modified_matrix
 
     @staticmethod
+    def multiply_attractive_and_repulsive_values(matrix: np.ndarray, attractive_multiplier: float,
+                                                 repulsive_multiplier: float) -> np.ndarray:
+        """
+        Multiply the attractive (negative) values in the matrix by one multiplier and the
+        repulsive (positive) values by another multiplier.
+
+        Which values are attractive and which are repulsive is decided from the matrix
+        that is passed in. This matters if a multiplier is negative. If the two multipliers
+        are applied one after the other, a negative attractive multiplier turns the attractive
+        values into positive values, which would then also be multiplied by the repulsive multiplier.
+
+        Parameters
+        ----------
+        matrix : np.ndarray
+            The input matrix with values to be modified.
+        attractive_multiplier : float
+            The value to multiply the negative elements by.
+        repulsive_multiplier : float
+            The value to multiply the positive elements by.
+
+        Returns
+        -------
+        np.ndarray
+            A new matrix with the attractive and repulsive values multiplied.
+        """
+        # Create a copy of the matrix to avoid modifying the original
+        modified_matrix = np.copy(matrix)
+        # find the attractive and repulsive values before anything is changed
+        attractive_values = matrix < 0
+        repulsive_values = matrix > 0
+        modified_matrix[attractive_values] *= attractive_multiplier
+        modified_matrix[repulsive_values] *= repulsive_multiplier
+        return modified_matrix
+
+    @staticmethod
     def increment_values_of_matrix(matrix: np.ndarray, increment: float, only_positive=False, only_negative=False) -> np.ndarray:
         """
         Increment all values in the matrix by a specified amount.
@@ -312,6 +347,7 @@ class VectorManipulation:
 
         return new_vector
 
+    @staticmethod
     def multiply_attractive_force(vector: List[float], factor: float) -> List[float]:
         """
         Multiply the attractive force of a vector by a given factor.
@@ -334,6 +370,7 @@ class VectorManipulation:
         # only change attractive values, which are negative.
         return [x * factor if x < 0 else x for x in vector]
     
+    @staticmethod
     def multiply_repulsive_force(vector: List[float], factor: float) -> List[float]:
         """
         Multiply the repulsive  force of a vector by a given factor.
@@ -355,3 +392,35 @@ class VectorManipulation:
 
         # only change repulsive values, which are positive.
         return [x * factor if x > 0 else x for x in vector]
+
+    @staticmethod
+    def multiply_attractive_and_repulsive_force(vector: List[float], attractive_factor: float,
+                                                repulsive_factor: float) -> List[float]:
+        """
+        Multiply the attractive force of a vector by one factor and the repulsive
+        force by another factor.
+
+        Which values are attractive and which are repulsive is decided from the vector
+        that is passed in. This matters if a factor is negative. If the two factors are
+        applied one after the other, a negative attractive factor turns the attractive
+        values into positive values, which would then also be multiplied by the repulsive factor.
+
+        Parameters
+        ----------
+        vector : list[float]
+            The input vector to be modified.
+        attractive_factor : float
+            The factor to multiply the attractive (negative) values by.
+        repulsive_factor : float
+            The factor to multiply the repulsive (positive) values by.
+
+        Returns
+        -------
+        list[float]
+            The modified vector.
+        """
+        if not isinstance(attractive_factor, (int, float)) or not isinstance(repulsive_factor, (int, float)):
+            raise TypeError("Factor must be a numerical value.")
+
+        # attractive values are negative and repulsive values are positive.
+        return [x * attractive_factor if x < 0 else x * repulsive_factor if x > 0 else x for x in vector]

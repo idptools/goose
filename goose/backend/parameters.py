@@ -7,6 +7,13 @@ import statistics as stat
 
 METAPREDICT_VERSIONS=[1,2,3]
 METAPREDICT_DEFAULT_VERSION = 3
+# The device that metapredict predicts disorder on if no device is specified. GOOSE checks a
+# few sequences at a time, and the cpu is the fastest for that. A GPU takes time for every
+# call, no matter how few sequences are in it. In tests on an Apple GPU ('mps'), a call took
+# about 85 milliseconds, and the cpu took 4 milliseconds for 5 sequences of 100 residues. The
+# GPU was only faster if hundreds of sequences were predicted in one call. Without a device,
+# metapredict 3.1 picks a GPU if there is one.
+METAPREDICT_DEFAULT_DEVICE = 'cpu'
 
 ALLOWED_CONSECUTIVE_ORDERED = 3
 ALLOWED_TOTAL_ORDERED_FRACTION = 0.05

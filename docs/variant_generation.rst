@@ -68,9 +68,12 @@ Common parameters
 Most variant types support these common parameters:
 
 - ``num_attempts`` (int): Number of attempts to generate variant (default: 100)
+- ``num_variants`` (int): Number of variants to generate (default: 1). See *Generating multiple variants* below.
+- ``allow_fewer_variants`` (bool): Whether to return the variants that were generated if fewer than ``num_variants`` could be generated (default: False). See *Generating multiple variants* below.
 - ``strict_disorder`` (bool): Whether to use strict disorder checking (default: False)
 - ``disorder_cutoff`` (float): Disorder cutoff threshold (default: from parameters)
 - ``metapredict_version`` (int): MetaPredict version to use (default: 3)
+- ``device`` (str): Device that MetaPredict predicts disorder on: ``'cpu'`` (default), ``'mps'`` (the GPU of an Apple computer), ``'cuda'``, or ``'cuda:N'`` (the CUDA GPU with index N). The CPU is the fastest for the few sequences that GOOSE checks at a time: in tests on an Apple computer, a ``constant_properties`` variant took 9 milliseconds with the default and 89 milliseconds with ``device='mps'``.
 - ``hydropathy_tolerance`` (float): Hydropathy tolerance (default: from parameters) (only if hydropathy is a factor)
 - ``kappa_tolerance`` (float): Kappa tolerance (default: from parameters) (only if kappa is a factor)
 
@@ -87,6 +90,38 @@ For some variants, you can specify amino acids by class. The classes are categor
 - ``histidine``: 'H'
 
 The ``Special Cases`` residues are, for any function that accounts for the class of a residue, not interchangeable with any other residues.
+
+Generating multiple variants
+----------------------------
+
+By default, ``variant()`` returns a single variant as a string. If you want more than one variant of the same sequence, set ``num_variants``. This works for every variant type and returns a list of variants with no duplicates.
+
+.. code-block:: python
+
+    test = 'QGENNENPQDQGSREGPQNNAWAQNNQDAQTSP'
+    variants = create.variant(test, 'constant_properties_and_class', num_variants=10)
+    print(len(variants))
+    # Output: 10
+
+Generating several variants in one call is much faster than calling ``variant()`` once for each variant. GOOSE only predicts the disorder of your input sequence once, and it checks the candidate sequences for disorder together instead of one at a time.
+
+A few things to keep in mind when using ``num_variants``:
+
+- The variants are all different from each other, and your input sequence is never returned as one of the variants.
+- GOOSE keeps going until it has the number of variants you asked for or until ``num_attempts`` attempts do not find any new variants.
+- If GOOSE cannot generate the number of variants you asked for, a ``GooseFail`` exception is raised that tells you how many it was able to generate (those variants are not returned). This can happen if there are not that many different variants possible (for example, shuffling a very short region).
+- If ``num_variants`` is 1 (the default), a string is returned instead of a list.
+
+If you would rather get the variants that GOOSE was able to generate than an error, set ``allow_fewer_variants=True``. GOOSE still tries to generate ``num_variants`` variants, but if it cannot, it returns a list of the variants it did generate. This means the list can have fewer variants than you asked for, so check its length if the number matters. If GOOSE cannot generate any variants at all, a ``GooseFail`` exception is still raised.
+
+.. code-block:: python
+
+    test = 'QGENNENPQDQGSREGPQNNAWAQNNQDAQTSP'
+    # the region that is shuffled only has 3 residues, so there are only 5 other ways to arrange it
+    variants = create.variant(test, 'shuffle_specific_regions', shuffle_regions=[(0, 3)],
+                              num_variants=10, allow_fewer_variants=True)
+    print(len(variants))
+    # Output: 5
 
 Shuffling variants
 ------------------
@@ -260,6 +295,8 @@ Constant properties and class by order
 
 The ``'constant_properties_and_class_by_order'`` variant type generates a variant with the same properties and maintains the order of amino acid classes.
 
+GOOSE first tries to change every residue to a different residue in the same class (residues that are the only member of their class, like glycine and proline, stay the same). If the hydropathy of your sequence cannot be matched that way, GOOSE keeps some of the original residues.
+
 **Example:**
 
 .. code-block:: python
@@ -267,7 +304,7 @@ The ``'constant_properties_and_class_by_order'`` variant type generates a varian
     test = 'QGENNENPQDQGSREGPQNNAWAQNNQDAQTSP'
     variant_seq = create.variant(test, 'constant_properties_and_class_by_order')
     print(variant_seq)
-    # Output: 'QGDNQDNPNEQGQRDGPNTSAYAQQNNELQNNP'
+    # Output: 'NGDQQDTPSESGQKDGPNQQMYMNQQNEMNQQP'
 
 Property modification variants
 ------------------------------
@@ -535,6 +572,8 @@ The ``variant()`` function provides comprehensive error handling:
 2. **Missing required parameters:** Each variant type has specific required parameters.
 3. **Invalid parameter values:** Check that parameter values are within valid ranges.
 4. **Variant generation failure:** If generation fails, try increasing ``num_attempts`` or adjusting target values.
+5. **Not enough variants:** If you set ``num_variants`` and GOOSE cannot generate that many different variants, try increasing ``num_attempts`` or requesting fewer variants. You can also set ``allow_fewer_variants=True`` to get the variants that were generated instead of an error.
+6. **Kappa cannot be reached:** Some kappa values are not possible for a sequence (for example, a very low kappa for a sequence with very few negatively charged residues). If the first 5 kappa optimizations for a variant all fail, GOOSE stops trying instead of using all of ``num_attempts``, because each failed kappa optimization can take a long time. This applies to the ``change_kappa``, ``change_fcr_minimize_class_changes``, ``change_properties_minimize_differences``, and ``change_any_properties`` variants. If this happens, try a different target value or increase ``kappa_tolerance``. If the target is further below the lowest kappa that any order of the charged residues of the sequence has than ``kappa_tolerance``, each kappa optimization stops after 50 iterations (200 for long sequences), so the variant fails quickly (see the section on kappa in the sequence generation documentation for how the lowest kappa depends on the charged residues).
 
 **Example error handling:**
 

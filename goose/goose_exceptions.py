@@ -11,6 +11,9 @@ class GooseInputError(Exception):
 class GooseFail(Exception):
     pass
 
+class GooseKappaFail(GooseFail):
+    pass
+
 class GooseInstallError(Exception):
     pass
 

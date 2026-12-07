@@ -2,6 +2,7 @@
 Version of sequence_generation.py but using the new vectorized functions.
 The strategy here is to generate many sequences rapidly and then filter for ones we want.
 '''
+import math
 import random
 import numpy as np
 import metapredict as meta
@@ -10,7 +11,9 @@ from goose import goose_exceptions
 from goose.backend import goose_tools, parameters
 from goose.backend_property_calculation.calculate_properties_batch import matrices_to_sequences
 from goose.backend_property_calculation.calculate_kappa import kappa as calculate_kappa
-from goose.backend_property_calculation.calculate_kappa import kappa_target_is_unreachable
+from goose.backend_property_calculation.calculate_kappa import (
+    kappa_target_is_below_lowest_kappa, kappa_target_is_unreachable, lowest_possible_kappa,
+)
 from goose.backend_property_optimization.optimize_kappa import optimize_kappa
 from goose.backend_property_optimization.optimize_hydropathy import optimize_hydropathy
 from goose.backend_sequence_generation.sequence_by_probability import SequenceGenerator, SequenceParameters
@@ -27,7 +30,8 @@ def check_disorder(sequences,
                               max_consecutive_ordered=parameters.ALLOWED_CONSECUTIVE_ORDERED,
                               max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
                               metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
-                              return_best_sequence=False):
+                              return_best_sequence=False,
+                              device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Check disorder of sequences using vectorized operations.
     
@@ -51,6 +55,9 @@ def check_disorder(sequences,
     return_best_sequence : bool
         If True, return the sequence with the best disorder score
         default is False
+    device : str
+        Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
+        default is 'cpu'
     
     Returns
     -------
@@ -68,7 +75,7 @@ def check_disorder(sequences,
         sequences = list(sequences.values())
     
     # predict disorder for sequences
-    disorder_predictions = meta.predict_disorder(sequences, version=metapredict_version)
+    disorder_predictions = meta.predict_disorder(sequences, version=metapredict_version, device=device)
     
     # separate out sequences and predictions into their own lists.
     seqs = [seq[0] for seq in disorder_predictions]
@@ -164,7 +171,8 @@ def by_properties(length,
                            batch_size=None,
                            check_sequence_disorder=True,
                            max_hydropathy_iterations=None,
-                           max_kappa_iterations=None):
+                           max_kappa_iterations=None,
+                           device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Generate sequences with specific properties and check for disorder.
     
@@ -224,6 +232,9 @@ def by_properties(length,
         Per-batch hydropathy iteration limit. None uses the optimizer's default.
     max_kappa_iterations : int or None
         Per-batch kappa iteration limit. None uses the optimizer's default.
+    device : str
+        Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
+        default is 'cpu'
 
     Returns
     -------
@@ -317,7 +328,7 @@ def by_properties(length,
             # set charge placement variable 
             preserve_charge_placement = True
             # make sure kappa is not -1
-            kappa_values = calculate_kappa(seqs)
+            kappa_values = calculate_kappa(seqs, flatten_each_window=True)
             # filter out sequences with kappa -1
             valid_indices = np.where(kappa_values != -1)[0]
             # get valid sequences
@@ -335,6 +346,19 @@ def by_properties(length,
             
             # make sure we still have sequences
             if seqs is None or len(seqs) == 0:
+                # The kappa optimization did not reach the target. If FCR and NCPR are specified,
+                # every sequence has the same number of positive and negative residues. If the
+                # target is below the lowest kappa that those residues can have in any order, no
+                # attempt can work.
+                if fcr is not None and ncpr is not None and kappa_target_is_below_lowest_kappa(
+                        length, positive, negative, kappa, kappa_tolerance):
+                    # the lowest kappa is rounded down, so that the message is true for the digits that are shown
+                    lowest_kappa = math.floor(lowest_possible_kappa(length, positive, negative) * 1000) / 1000
+                    raise goose_exceptions.GooseFail(
+                        f'Kappa {kappa:g} is unreachable within tolerance {kappa_tolerance:g} for '
+                        f'{positive} positive and {negative} negative residues at length {length}. '
+                        f'No order of these residues has a kappa below {lowest_kappa:.3f}.',
+                    )
                 continue
 
         else:
@@ -350,7 +374,8 @@ def by_properties(length,
                                         max_consecutive_ordered=max_consecutive_ordered,
                                         max_total_ordered=max_total_ordered,
                                         metapredict_version=metapredict_version,
-                                        return_best_sequence=True)
+                                        return_best_sequence=True,
+                                        device=device)
             
             # if we still have a string, try to optimize it
             if isinstance(seqs, str):
@@ -359,9 +384,10 @@ def by_properties(length,
                     seqs=optimize_disorder(seqs, disorder_cutoff=disorder_cutoff, 
                             max_iterations=20, 
                             preserve_charge_placement=preserve_charge_placement,
-                            metapredict_version=metapredict_version)
+                            metapredict_version=metapredict_version,
+                            device=device)
                     # check if the optimized sequence meets the disorder cutoffa
-                    cur_disorder = meta.predict_disorder(seqs, version=metapredict_version)
+                    cur_disorder = meta.predict_disorder(seqs, version=metapredict_version, device=device)
                     if np.min(cur_disorder) >= disorder_cutoff:
                         return seqs  
                 else:
@@ -397,7 +423,8 @@ def by_fractions(length,
                                 max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
                                 metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
                                 return_all_sequences=False,
-                                batch_size=None):
+                                batch_size=None,
+                                device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """"
     Generate sequences with specific fractions of amino acids and check for disorder."
 
@@ -436,6 +463,9 @@ def by_fractions(length,
     batch_size : int
         Number of sequences to generate in each batch
         default is None
+    device : str
+        Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
+        default is 'cpu'
     """
     # if batch size not specified, set it based on metapredict version
     if batch_size is None:
@@ -481,7 +511,8 @@ def by_fractions(length,
                                         max_consecutive_ordered=max_consecutive_ordered,
                                         max_total_ordered=max_total_ordered,
                                         metapredict_version=metapredict_version,
-                                        return_best_sequence=True)
+                                        return_best_sequence=True,
+                                        device=device)
 
         # the check_disordered_vectorized only returns a string if the sequence doesn't make
         # the cutoff for bieng disordered. Try to optimize it. 
@@ -506,15 +537,17 @@ def by_fractions(length,
                                             max_consecutive_ordered=max_consecutive_ordered,
                                             max_total_ordered=max_total_ordered,
                                             metapredict_version=metapredict_version,
-                                            return_best_sequence=True)
+                                            return_best_sequence=True,
+                                            device=device)
                 
                 # if we still have a string, try to optimize it
                 if isinstance(seqs, str):
                     seqs=optimize_disorder(seqs, disorder_cutoff=disorder_cutoff,
                             max_iterations=500, preserve_charge_placement=False,
-                            metapredict_version=metapredict_version)
+                            metapredict_version=metapredict_version,
+                            device=device)
                     # check if the optimized sequence meets the disorder cutoffa
-                    cur_disorder = meta.predict_disorder(seqs, version=metapredict_version)
+                    cur_disorder = meta.predict_disorder(seqs, version=metapredict_version, device=device)
                     if np.min(cur_disorder) >= disorder_cutoff:
                         return seqs 
                     else:
@@ -566,7 +599,8 @@ def by_class(length: int,
                             metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
                             max_consecutive_ordered=parameters.ALLOWED_CONSECUTIVE_ORDERED,
                             max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
-                            remaining_probabilities=None):
+                            remaining_probabilities=None,
+                            device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Generate a sequence of a specified length with specific amino acid class fractions.
     Non-specified classes will be randomly filled in. 
@@ -609,6 +643,8 @@ def by_class(length: int,
     remaining_probabilities : dict, optional
         Dictionary of probabilities for the unspecified amino acid classes.
         If not provided, the unspecified classes will be filled randomly.
+    device : str, default=parameters.METAPREDICT_DEFAULT_DEVICE
+        Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
 
     Returns
     -------
@@ -637,7 +673,8 @@ def by_class(length: int,
                                                         disorder_cutoff=disorder_cutoff,
                                                         max_consecutive_ordered=max_consecutive_ordered,
                                                         max_total_ordered=max_total_ordered,
-                                                        metapredict_version=metapredict_version)
+                                                        metapredict_version=metapredict_version,
+                                                        device=device)
         # if we have a disordered sequence, return it
         if disordered_seqs is not None:
             return disordered_seqs[0]
@@ -656,7 +693,8 @@ def by_dimensions(seq_length, objective_dim, rg_or_re='rg',
                        metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
                        max_consecutive_ordered=parameters.ALLOWED_CONSECUTIVE_ORDERED,
                        max_total_ordered=parameters.ALLOWED_TOTAL_ORDERED_FRACTION,
-                       num_attempts_dimensions=parameters.RG_RE_ATTEMPT_NUMBER,):
+                       num_attempts_dimensions=parameters.RG_RE_ATTEMPT_NUMBER,
+                       device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Create a sequence of a specified length that meets a target radius of gyration (Rg)
     or end-to-end distance (Re) with a given error tolerance.
@@ -697,6 +735,8 @@ def by_dimensions(seq_length, objective_dim, rg_or_re='rg',
     max_total_ordered : float or int, default=0.05
         If float (0-1): Maximum fraction of residues allowed to be below the cutoff
         If int (>1): Maximum absolute number of residues allowed to be below the cutoff
+    device : str, default=parameters.METAPREDICT_DEFAULT_DEVICE
+        Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
 
     Returns
     -------
@@ -724,7 +764,8 @@ def by_dimensions(seq_length, objective_dim, rg_or_re='rg',
                                                         disorder_cutoff=disorder_cutoff,
                                                         max_consecutive_ordered=max_consecutive_ordered,
                                                         max_total_ordered=max_total_ordered,
-                                                        metapredict_version=metapredict_version)
+                                                        metapredict_version=metapredict_version,
+                                                        device=device)
             # if we have a disordered sequence, return it
             if disordered_seqs is not None:
                 return disordered_seqs[0]

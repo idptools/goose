@@ -4,6 +4,45 @@ from goose.data.defined_aa_classes import aa_classes_by_aa, min_class_hydro, max
 import metapredict as meta
 from goose.backend import parameters
 from goose import goose_exceptions
+from goose.backend_property_calculation.calculate_properties_batch import AA_TO_INT, HYDROPATHY_SCALE
+
+
+def _make_class_options():
+    """
+    Make arrays that hold the same information as aa_classes_by_aa (the residues
+    that each residue can be changed to within its class) so that residues can
+    be changed for many sequences at once.
+
+    Returns
+    -------
+    tuple
+        (options, number_of_options) where options has one row per amino acid
+        (in the order of AA_TO_INT) with the amino acids it can be changed to as
+        integers, and number_of_options is the number of options for each amino acid.
+        Rows with fewer options than columns have their last option repeated.
+    """
+    max_options = max(len(options) for options in aa_classes_by_aa.values())
+    class_options = np.zeros((len(AA_TO_INT), max_options), dtype=np.int8)
+    num_class_options = np.zeros(len(AA_TO_INT), dtype=int)
+    for aa, options in aa_classes_by_aa.items():
+        option_indices = [AA_TO_INT[option] for option in options]
+        num_class_options[AA_TO_INT[aa]] = len(option_indices)
+        # repeat the last option so every row has the same number of values.
+        option_indices = option_indices + [option_indices[-1]] * (max_options - len(option_indices))
+        class_options[AA_TO_INT[aa]] = option_indices
+    return class_options, num_class_options
+
+
+# The residues each residue can be changed to within its class (as integers).
+# These are made once here so they are not remade every time sequences are generated.
+CLASS_OPTIONS, NUM_CLASS_OPTIONS = _make_class_options()
+# the hydropathy of each option
+CLASS_OPTION_HYDROPATHY = HYDROPATHY_SCALE[CLASS_OPTIONS]
+# True for the options that are real options (not the repeats of the last option)
+CLASS_OPTION_IS_REAL = np.arange(CLASS_OPTIONS.shape[1]) < NUM_CLASS_OPTIONS[:, np.newaxis]
+# lowest and highest hydropathy each residue can have after it is changed
+MIN_CLASS_OPTION_HYDROPATHY = np.min(np.where(CLASS_OPTION_IS_REAL, CLASS_OPTION_HYDROPATHY, np.inf), axis=1)
+MAX_CLASS_OPTION_HYDROPATHY = np.max(np.where(CLASS_OPTION_IS_REAL, CLASS_OPTION_HYDROPATHY, -np.inf), axis=1)
 
 
 def count_charge_signs(sequence):
@@ -171,6 +210,125 @@ def change_all_residues_within_class(input_sequence):
     return ''.join(seq_list)
 
 
+def class_option_probabilities(hydropathy_weight=0.0):
+    """
+    Get the probability of choosing each of the residues that a residue can be
+    changed to within its class.
+
+    Parameters
+    ----------
+    hydropathy_weight : float
+        How much the choice depends on the hydropathy of the options.
+        If 0, every option is equally likely. Positive values make options with
+        a higher hydropathy more likely and negative values make options with a
+        lower hydropathy more likely.
+        Default is 0.0
+
+    Returns
+    -------
+    np.ndarray
+        Array with one row per amino acid (in the order of AA_TO_INT) that has
+        the probability of each of its options (see CLASS_OPTIONS).
+    """
+    weights = np.where(CLASS_OPTION_IS_REAL, hydropathy_weight * CLASS_OPTION_HYDROPATHY, -np.inf)
+    # subtract the largest value in each row before taking the exponential so the values can't overflow.
+    weights = np.exp(weights - np.max(weights, axis=1, keepdims=True))
+    return weights / np.sum(weights, axis=1, keepdims=True)
+
+
+def get_class_change_hydropathy_weight(seq_array, target_hydropathy,
+                                       hydropathy_tolerance=parameters.MAXIMUM_HYDRO_ERROR):
+    """
+    Find the hydropathy weight (see class_option_probabilities) to use so that
+    sequences made by change_all_residues_within_class_vectorized have the target
+    hydropathy on average.
+
+    When every residue is changed to a random residue within its class, the
+    hydropathy of the new sequence is usually different from the hydropathy of
+    the starting sequence. For example, A can only be changed to I, L, M, or V,
+    which all have a higher hydropathy than A. Making options with a lower (or
+    higher) hydropathy more likely corrects for this.
+
+    Parameters
+    ----------
+    seq_array : np.ndarray
+        The starting sequence as a 1D array of integers (see sequences_to_matrices).
+    target_hydropathy : float
+        The mean hydropathy the new sequences should have.
+    hydropathy_tolerance : float
+        Acceptable difference between achieved and target hydropathy.
+
+    Returns
+    -------
+    float or None
+        The hydropathy weight. This is 0.0 if choosing every option with equal
+        probability is already close to the target. None is returned if the target
+        hydropathy can not be reached when every residue is changed.
+    """
+    # number of each amino acid in the sequence
+    aa_counts = np.bincount(seq_array, minlength=len(AA_TO_INT))
+    seq_length = len(seq_array)
+
+    def average_hydropathy(hydropathy_weight):
+        # average hydropathy of the sequences that are made using this weight
+        probabilities = class_option_probabilities(hydropathy_weight)
+        option_hydropathy = np.sum(probabilities * CLASS_OPTION_HYDROPATHY, axis=1)
+        return np.sum(aa_counts * option_hydropathy) / seq_length
+
+    # see if we are close enough without favoring any of the options.
+    if abs(average_hydropathy(0.0) - target_hydropathy) <= hydropathy_tolerance / 2:
+        return 0.0
+
+    # make sure the target hydropathy is possible when every residue is changed.
+    min_hydropathy = np.sum(aa_counts * MIN_CLASS_OPTION_HYDROPATHY) / seq_length
+    max_hydropathy = np.sum(aa_counts * MAX_CLASS_OPTION_HYDROPATHY) / seq_length
+    if target_hydropathy < min_hydropathy - hydropathy_tolerance or target_hydropathy > max_hydropathy + hydropathy_tolerance:
+        return None
+
+    # The average hydropathy always increases as the weight increases. This means
+    # we can find the weight by repeatedly halving the range that it has to be in.
+    low_weight, high_weight = -50.0, 50.0
+    for _ in range(40):
+        hydropathy_weight = (low_weight + high_weight) / 2
+        if average_hydropathy(hydropathy_weight) < target_hydropathy:
+            low_weight = hydropathy_weight
+        else:
+            high_weight = hydropathy_weight
+    return (low_weight + high_weight) / 2
+
+
+def change_all_residues_within_class_vectorized(seq_array, num_sequences, hydropathy_weight=0.0):
+    """
+    Make many sequences at once where every residue is changed to a different
+    residue within the same class. This does the same thing as
+    change_all_residues_within_class, but for many sequences at once.
+
+    Parameters
+    ----------
+    seq_array : np.ndarray
+        The starting sequence as a 1D array of integers (see sequences_to_matrices).
+    num_sequences : int
+        The number of sequences to make.
+    hydropathy_weight : float
+        How much the choice of the new residues depends on their hydropathy
+        (see class_option_probabilities and get_class_change_hydropathy_weight).
+        Default is 0.0, which means every option is equally likely.
+
+    Returns
+    -------
+    np.ndarray
+        2D array of shape (num_sequences, sequence_length) with the new sequences as integers.
+    """
+    # cumulative probability of the options for the residue at each position in the sequence
+    cumulative_probabilities = np.cumsum(class_option_probabilities(hydropathy_weight), axis=1)[seq_array]
+    # Choose an option for every position in every sequence. The option that gets chosen is
+    # the first one that has a cumulative probability greater than the random number, which
+    # is the same as the number of options with a cumulative probability below the random number.
+    random_numbers = np.random.random((num_sequences, len(seq_array)))
+    chosen_options = np.sum(random_numbers[:, :, np.newaxis] > cumulative_probabilities[np.newaxis, :, :-1], axis=2)
+    return CLASS_OPTIONS[seq_array[np.newaxis, :], chosen_options]
+
+
 def check_hydropathy(variant_sequence: str,
                      target_hydropathy: float,
                      hydropathy_tolerance: float) -> bool:
@@ -198,6 +356,62 @@ def check_hydropathy(variant_sequence: str,
         False otherwise.
     """
     return abs(Protein(variant_sequence).hydrophobicity - target_hydropathy) <= hydropathy_tolerance
+
+
+# The charged residues, and the lowest and highest hydropathy of the residues that are not charged.
+# These are used to check if a target hydropathy can be reached without changing the charged residues.
+CHARGED_RESIDUES = ('D', 'E', 'K', 'R')
+MIN_NOT_CHARGED_HYDROPATHY = min(HYDROPATHY_SCALE[index] for aa, index in AA_TO_INT.items() if aa not in CHARGED_RESIDUES)
+MAX_NOT_CHARGED_HYDROPATHY = max(HYDROPATHY_SCALE[index] for aa, index in AA_TO_INT.items() if aa not in CHARGED_RESIDUES)
+
+
+def hydropathy_target_is_unreachable(sequence: str,
+                                     target_hydropathy: float,
+                                     hydropathy_tolerance: float) -> bool:
+    """
+    Check if a target hydropathy can not be reached by a sequence when its charged
+    residues (D, E, K, and R) are kept as they are and the other residues can
+    only be changed to residues that are not charged.
+
+    The highest hydropathy the sequence can have is when every residue that is not
+    charged is the most hydrophobic residue (I), and the lowest is when every one of
+    them is the least hydrophobic residue that is not charged (N or Q). If the target
+    is further than the tolerance from that range, hydropathy optimization that
+    preserves the charged residues can not reach it. Checking this first lets us skip
+    an optimization that would use all of its iterations and still fail.
+
+    Parameters:
+    -----------
+    sequence : str
+        The sequence that the hydropathy would be optimized for.
+
+    target_hydropathy : float
+        The target hydropathy value.
+
+    hydropathy_tolerance : float
+        The acceptable deviation from the target hydropathy.
+
+    Returns:
+    --------
+    bool
+        True if the target hydropathy can not be reached. False if it is
+        within the range of hydropathy values the sequence can have.
+    """
+    # add up the hydropathy of the charged residues and count the residues that are not charged.
+    charged_hydropathy = 0.0
+    num_not_charged = 0
+    for aa in sequence:
+        if aa in CHARGED_RESIDUES:
+            charged_hydropathy += HYDROPATHY_SCALE[AA_TO_INT[aa]]
+        else:
+            num_not_charged += 1
+    lowest_hydropathy = (charged_hydropathy + num_not_charged * MIN_NOT_CHARGED_HYDROPATHY) / len(sequence)
+    highest_hydropathy = (charged_hydropathy + num_not_charged * MAX_NOT_CHARGED_HYDROPATHY) / len(sequence)
+    # A very small amount is added to the tolerance so that rounding of floating point
+    # numbers can never make a target that can be reached look like it can not be reached.
+    allowed_difference = hydropathy_tolerance + 1e-9
+    return bool(target_hydropathy > highest_hydropathy + allowed_difference
+                or target_hydropathy < lowest_hydropathy - allowed_difference)
 
 
 def calculate_amino_acid_class_fractions(sequence: str) -> dict:
@@ -604,9 +818,10 @@ def find_hydro_range_constant_class(
 
 
 
-def predict_variant_disorder_threshold(original_sequence, disorder_cutoff, metapredict_version):
+def predict_variant_disorder_threshold(original_sequence, disorder_cutoff, metapredict_version,
+                                       device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """Predict the per-position reference used for relaxed variant filtering."""
-    original_disorder = meta.predict_disorder([original_sequence], version=metapredict_version)
+    original_disorder = meta.predict_disorder([original_sequence], version=metapredict_version, device=device)
     return np.minimum(original_disorder[0][1], disorder_cutoff)
 
 
@@ -617,7 +832,9 @@ def check_variant_disorder_vectorized(
                               disorder_cutoff=parameters.DISORDER_THRESHOLD,
                               metapredict_version=parameters.METAPREDICT_DEFAULT_VERSION,
                               return_best_sequence=False,
-                              *, original_disorder_scores=None):
+                              *, original_disorder_scores=None,
+                              return_original_disorder_scores=False,
+                              device=parameters.METAPREDICT_DEFAULT_DEVICE):
     """
     Check disorder of sequences using vectorized operations.
     This function defaults to comparing against a starting variant sequence. 
@@ -647,11 +864,24 @@ def check_variant_disorder_vectorized(
         default is False
     original_disorder_scores : np.ndarray or None
         Precomputed, cutoff-clipped reference for relaxed filtering, if available.
+        If this is None and strict_disorder is False, the original sequence is
+        predicted in the same call as the sequences that are being checked.
+    return_original_disorder_scores : bool
+        If True, also return the cutoff-clipped reference for the original sequence
+        so that it can be reused the next time sequences are checked.
+        This is None if strict_disorder is True and no reference was passed in.
+        default is False
+    device : str
+        Device that metapredict predicts disorder on ('cpu', 'mps', 'cuda', or 'cuda:N')
+        default is 'cpu'
     
     Returns
     -------
     list
-        List of sequences that are disordered
+        List of sequences that are disordered. None is returned if none of
+        the sequences are disordered or if there were no sequences to check.
+        If return_original_disorder_scores is True, a tuple of
+        (list of sequences that are disordered, original_disorder_scores) is returned.
     """
     # if sequences are a numpy array, convert to list
     if isinstance(sequences, np.ndarray):
@@ -663,8 +893,22 @@ def check_variant_disorder_vectorized(
     if isinstance(sequences, dict):
         sequences = list(sequences.values())
 
-    # predict disorder for sequences
-    disorder_predictions = meta.predict_disorder(sequences, version=metapredict_version)
+    # if there are no sequences, there is nothing to check.
+    if len(sequences) == 0:
+        if return_original_disorder_scores:
+            return None, original_disorder_scores
+        return None
+
+    # if strict_disorder is False, we need the disorder of the original sequence.
+    # If we don't have it yet, predict it in the same call as the sequences we are
+    # checking. One call with all of the sequences is faster than two separate calls.
+    if not strict_disorder and original_disorder_scores is None:
+        disorder_predictions = meta.predict_disorder([original_sequence] + list(sequences), version=metapredict_version, device=device)
+        original_disorder_scores = np.minimum(disorder_predictions[0][1], disorder_cutoff)
+        disorder_predictions = disorder_predictions[1:]
+    else:
+        # predict disorder for sequences
+        disorder_predictions = meta.predict_disorder(sequences, version=metapredict_version, device=device)
 
     # separate out sequences and predictions into their own lists.
     seqs = [seq[0] for seq in disorder_predictions]
@@ -674,13 +918,8 @@ def check_variant_disorder_vectorized(
     if strict_disorder:
         disorder = np.all(disorder_scores > disorder_cutoff, axis=1)
 
-    # if strict_disorder is False, we need to get the disorder of the original sequence
+    # if strict_disorder is False, compare to the disorder of the original sequence
     else:
-        if original_disorder_scores is None:
-            original_disorder_scores = predict_variant_disorder_threshold(
-                original_sequence, disorder_cutoff, metapredict_version,
-            )
-        
         # Create binary mask where True means that the values in the disorder_scores
         # are greater than original_disorder_scores
         mask = disorder_scores > original_disorder_scores
@@ -696,11 +935,14 @@ def check_variant_disorder_vectorized(
     if return_best_sequence and len(disordered_seqs) == 0:
         # return the sequence with the highest mean disorder score
         best_index = np.argmax(np.mean(disorder_scores, axis=1))
-        return seqs[best_index]
+        disordered_seqs = seqs[best_index]
     
-    if disordered_seqs == []:
+    elif disordered_seqs == []:
         # if no disordered sequences, return None
-        return None
+        disordered_seqs = None
     
+    if return_original_disorder_scores:
+        return disordered_seqs, original_disorder_scores
+
     # return disordered_seqs
     return disordered_seqs
